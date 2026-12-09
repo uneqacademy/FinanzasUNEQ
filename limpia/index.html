@@ -1521,11 +1521,13 @@
     t.movimientos = t.movimientos.filter(m=> !idsContrato.has(m.origen));
     if(t.movimientos.length !== antes) cambio = true;
     const cierre = (state.cartola.movimientos || []).find(m=> m.id === CIERRE_5994.id);
-    if(cierre && !t.movimientos.some(m=> m.origen === 'cierre:5994')){
+    // El Flujo de Caja solo lee entradas con origen ingreso:/giro:/sobregiro:; el movimiento de cierre se renombra para que cuente ahí.
+    t.movimientos.forEach(m=>{ if(m.origen === 'cierre:5994'){ m.origen = 'sobregiro:cierre5994'; cambio = true; } });
+    if(cierre && !t.movimientos.some(m=> m.origen === 'sobregiro:cierre5994')){
       const monto = (Number(cierre.abono) || 0) + (cierre.saldo < 0 ? -cierre.saldo : 0);
       if(monto > 0){
         t.movimientos.push({ id: uid('tes'), fecha: cierre.fecha, boveda:'operacion', tipo:'entrada', monto,
-          descripcion:'Cierre cuenta 5994: el saldo negativo pasa a deuda directa (no resta caja hasta que se pague)', origen:'cierre:5994' });
+          descripcion:'Cierre cuenta 5994: el saldo negativo pasa a deuda directa (no resta caja hasta que se pague)', origen:'sobregiro:cierre5994' });
         cambio = true;
       }
     }
