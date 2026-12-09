@@ -1511,6 +1511,26 @@
     renombrados.forEach(m=>{ if(m.estado === 'clasificado') cartolaAplicarEfectos(m); });
     return renombrados.length > 0;
   }
+  // Repara el flujo ya guardado: quita la salida de caja de los gastos que vienen de una venta (comisión de pasarela / anticipo)
+  // y deja la cuenta 5994 cerrada en $0 para el flujo (su sobregiro pasa a deuda directa, que no resta caja hasta que se pague).
+  function repararFlujoCuadreItau(){
+    const t = state.tesoreria; if(!t || !Array.isArray(t.movimientos)) return false;
+    let cambio = false;
+    const idsContrato = new Set(state.gastos.filter(g=> g.origenContrato).map(g=> 'gasto:' + g.id));
+    const antes = t.movimientos.length;
+    t.movimientos = t.movimientos.filter(m=> !idsContrato.has(m.origen));
+    if(t.movimientos.length !== antes) cambio = true;
+    const cierre = (state.cartola.movimientos || []).find(m=> m.id === CIERRE_5994.id);
+    if(cierre && !t.movimientos.some(m=> m.origen === 'cierre:5994')){
+      const monto = (Number(cierre.abono) || 0) + (cierre.saldo < 0 ? -cierre.saldo : 0);
+      if(monto > 0){
+        t.movimientos.push({ id: uid('tes'), fecha: cierre.fecha, boveda:'operacion', tipo:'entrada', monto,
+          descripcion:'Cierre cuenta 5994: el saldo negativo pasa a deuda directa (no resta caja hasta que se pague)', origen:'cierre:5994' });
+        cambio = true;
+      }
+    }
+    return cambio;
+  }
   function quitarAsignacionesIngresos(){
     let cambio = false;
     const esPct = k=> k.indexOf('pct_') === 0;
@@ -2972,6 +2992,7 @@
       if(quitarGastosDuplicados()) await saveKey('gastos', state.gastos, {silent:true});
       if(cerrarCuenta5994()) await saveKey('cartola', state.cartola, {silent:true});
       if(repararIdsRepetidosCartola()) await cartolaGuardarTodo();
+      if(repararFlujoCuadreItau()) await saveKey('tesoreria', state.tesoreria, {silent:true});
       if(quitarAsignacionesIngresos()){
         await saveKey('ingresos', state.ingresos, {silent:true});
         await saveKey('cartola', state.cartola, {silent:true});
@@ -3541,7 +3562,9 @@
   function syncTesoreriaGasto(gasto){
     const origen = `gasto:${gasto.id}`;
     const idx = state.tesoreria.movimientos.findIndex(m=> m.origen === origen);
-    if(!gasto.boveda){
+    // Las comisiones y anticipos que salen de una venta (origenContrato) ya vienen descontados del depósito que llega al banco:
+    // cuentan en el Estado de Resultados, pero no mueven la caja (el flujo solo se mueve con las cuentas corrientes de Itaú).
+    if(!gasto.boveda || gasto.origenContrato){
       if(idx>-1) state.tesoreria.movimientos.splice(idx,1);
       return;
     }
