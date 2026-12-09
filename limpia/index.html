@@ -1498,6 +1498,19 @@
     delete arch.provisoria; arch.cerrada = true; arch.hasta = CIERRE_5994.fecha; arch.saldoFinal = CIERRE_5994.saldoFinal; arch.n = (arch.n || 0) + (dif !== 0 ? 1 : 0);
     return true;
   }
+  // Dos líneas idénticas en una cartola (misma fecha, descripción, monto y saldo) recibían el mismo id: la segunda quedaba sin efecto
+  // (por ejemplo, un "Abono desde línea de crédito" de $15.000 repetido el 23-nov registraba un solo uso). Se les da un id propio y se aplican.
+  function idCartolaBase(m){ return [m.cuenta, m.fecha, m.oper, m.desc, m.abono, m.cargo, m.saldo].join('|'); }
+  function repararIdsRepetidosCartola(){
+    const movs = (state.cartola && state.cartola.movimientos) || [];
+    const vistos = {}; const renombrados = [];
+    movs.forEach(m=>{
+      const n = (vistos[m.id] = (vistos[m.id] || 0) + 1);
+      if(n > 1){ m.id = 'cl_' + cartolaHash(idCartolaBase(m) + '|rep' + n); renombrados.push(m); }
+    });
+    renombrados.forEach(m=>{ if(m.estado === 'clasificado') cartolaAplicarEfectos(m); });
+    return renombrados.length > 0;
+  }
   function quitarAsignacionesIngresos(){
     let cambio = false;
     const esPct = k=> k.indexOf('pct_') === 0;
@@ -2958,6 +2971,7 @@
       // Los ingresos que entran a la cuenta son solo flujo: se quitan las asignaciones a líneas de negocio que tuvieran.
       if(quitarGastosDuplicados()) await saveKey('gastos', state.gastos, {silent:true});
       if(cerrarCuenta5994()) await saveKey('cartola', state.cartola, {silent:true});
+      if(repararIdsRepetidosCartola()) await cartolaGuardarTodo();
       if(quitarAsignacionesIngresos()){
         await saveKey('ingresos', state.ingresos, {silent:true});
         await saveKey('cartola', state.cartola, {silent:true});
@@ -6794,6 +6808,8 @@ ${INSTRUCCIONES_FORMATO_ASESOR}
       });
     }
 
+    const repetidos = {};
+    movs.forEach(m=>{ const n = (repetidos[m.id] = (repetidos[m.id] || 0) + 1); if(n > 1) m.id = 'cl_' + cartolaHash(idCartolaBase({ cuenta, ...m }) + '|rep' + n); });
     const avisos = [];
     let corrido = saldoAnterior, desfases = 0;
     movs.forEach(m=>{ corrido += m.abono - m.cargo; if(Math.round(corrido) !== Math.round(m.saldo)){ desfases++; corrido = m.saldo; } });
