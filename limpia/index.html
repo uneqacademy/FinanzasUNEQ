@@ -3666,7 +3666,7 @@
   }
   // Dólar observado del día (o del último día hábil anterior). 0 si no se pudo obtener.
   // El servicio (mindicador.cl) a veces tarda más de 30 segundos: se guarda cada dólar obtenido en este navegador, se reutiliza el que ya
-  // se usó en otra compra del mismo día, se espera hasta 20 s por intento y solo se retrocede un día cuando ese día no tiene dato (fin de semana).
+  // se usó en otra compra del mismo día, se espera hasta 8 s por intento (2 intentos) y solo se retrocede un día cuando ese día no tiene dato (fin de semana).
   async function obtenerDolarDelDia(fechaISO){
     const clave = 'fa_dolar_' + fechaISO;
     try{ const c = Number(localStorage.getItem(clave)); if(c > 0) return c; }catch(e){}
@@ -3675,10 +3675,10 @@
     if(usado) return usado;
     let fecha = new Date(fechaISO + 'T00:00:00');
     let retrocesos = 0, fallas = 0;
-    while(retrocesos < 5 && fallas < 3){
+    while(retrocesos < 5 && fallas < 2){
       const dd = `${String(fecha.getDate()).padStart(2,'0')}-${String(fecha.getMonth()+1).padStart(2,'0')}-${fecha.getFullYear()}`;
       try{
-        const resp = await Promise.race([fetch(`https://mindicador.cl/api/dolar/${dd}`), new Promise((_, rej)=> setTimeout(()=> rej(new Error('tiempo agotado')), 20000))]);
+        const resp = await Promise.race([fetch(`https://mindicador.cl/api/dolar/${dd}`), new Promise((_, rej)=> setTimeout(()=> rej(new Error('tiempo agotado')), 8000))]);
         if(resp.status === 404){ fecha.setDate(fecha.getDate() - 1); retrocesos++; continue; }
         if(!resp.ok) throw new Error('status ' + resp.status);
         const j = await resp.json();
@@ -3689,6 +3689,15 @@
       } catch(e){ fallas++; }
     }
     return 0;
+  }
+  // Si el servicio del dólar no responde: el dólar ya usado en la compra con tarjeta más cercana en fechas (hasta 10 días). 0 si no hay ninguno.
+  function dolarAproximado(fechaISO){
+    const t0 = new Date(fechaISO + 'T00:00:00').getTime();
+    const fuentes = [...(state.gastos || []).filter(g=> g.monedaOriginal === 'USD'), ...((state.cartola && state.cartola.tarjetaMovs) || []).filter(m=> m.moneda === 'USD' && !m.tipoCambioAprox)]
+      .filter(x=> Number(x.tipoCambio) > 0 && x.fecha);
+    let mejor = null, dist = 11;
+    fuentes.forEach(x=>{ const d = Math.abs(new Date(x.fecha + 'T00:00:00').getTime() - t0) / 86400000; if(d < dist){ dist = d; mejor = Number(x.tipoCambio); } });
+    return mejor || 0;
   }
   // Valida los datos del formulario de gasto y los convierte en lo que hay que guardar:
   // { gasto, tarjetaId } (un gasto normal o con tarjeta de crédito) o { pagoDeuda } (pago de una deuda).
@@ -7780,7 +7789,7 @@ ${INSTRUCCIONES_FORMATO_ASESOR}
   // Crea los gastos de varias compras clasificadas de una vez (con su efecto en la deuda de la tarjeta). Todo se hace en
   // memoria y SIN guardar: quien llama guarda una sola vez al final (guardar compra por compra era lo que dejaba la pantalla pegada).
   async function tarjetaAplicarEfectosLote(movs){
-    const fallidos = []; let error = '';
+    const fallidos = []; let error = ''; let aprox = 0;
     const fechas = [...new Set(movs.filter(m=> m.estado === 'clasificado' && m.moneda === 'USD' && !(m.tipoCambio > 0)).map(m=> m.fecha))];
     if(fechas.length) showToast(`Buscando el dólar de ${fechas.length === 1 ? 'esa fecha' : fechas.length + ' fechas'} (el servicio puede tardar hasta un minuto)…`);
     await Promise.all(fechas.map(f=> dolarDelDiaCache(f)));
@@ -7789,7 +7798,8 @@ ${INSTRUCCIONES_FORMATO_ASESOR}
       if(mov.estado !== 'clasificado') continue;
       const d = mov.detalle || {};
       const esUSD = mov.moneda === 'USD';
-      const tc = esUSD ? (mov.tipoCambio > 0 ? mov.tipoCambio : await dolarDelDiaCache(mov.fecha)) : '';
+      let tc = esUSD ? (mov.tipoCambio > 0 ? mov.tipoCambio : await dolarDelDiaCache(mov.fecha)) : '';
+      if(esUSD && !(tc > 0)){ const ap = dolarAproximado(mov.fecha); if(ap > 0){ tc = ap; mov.tipoCambio = ap; mov.tipoCambioAprox = true; aprox++; } }
       if(esUSD && !(tc > 0)){ fallidos.push(mov); error = 'No pude obtener el dólar del ' + fmtDate(mov.fecha) + '. Revisa tu conexión e inténtalo de nuevo.'; continue; }
       const data = {
         fecha: mov.fecha, metodo: TARJETA_METODO[mov.tarjeta], moneda: esUSD ? 'USD' : 'CLP', proveedor: d.proveedor || cartolaNombreCorto(mov.desc),
@@ -7813,6 +7823,7 @@ ${INSTRUCCIONES_FORMATO_ASESOR}
       syncTesoreriaGasto(r.gasto);
       syncTesoreriaGastoUSD(r.gasto);
     }
+    if(aprox) showToast('El servicio del dólar no respondió: en ' + aprox + ' compra' + (aprox === 1 ? '' : 's') + ' usé el dólar de la compra más cercana en fechas (queda marcado como aproximado; puedes editarlo con el dólar exacto).');
     return { fallidos, error };
   }
   // Una sola compra. Devuelve true si quedó aplicada (quien llama guarda).
@@ -7989,6 +8000,7 @@ ${INSTRUCCIONES_FORMATO_ASESOR}
             <div class="fa-field"><label>Proyecto / Evento (opcional)</label>
               <select name="proyecto" onchange="window.faProyectoPct(this)">${opcionesProyecto('')}</select>
             </div>
+            ${m.moneda === 'USD' ? `<div class="fa-field"><label>Dólar de esa fecha (opcional)</label><input type="number" name="tipoCambio" min="0" step="0.01" placeholder="${m.tipoCambio > 0 ? m.tipoCambio : 'se busca solo'}" value="${m.tipoCambio > 0 && !m.tipoCambioAprox ? m.tipoCambio : ''}"></div>` : ''}
           </div>
           <div class="fa-hint" style="margin:6px 0 4px;">Asignación a líneas de negocio (opcional — si la completas, tiene que sumar 100%; al elegir un evento se propone su línea):</div>
           <div class="fa-form-grid" style="grid-template-columns:repeat(4,1fr);">
@@ -8011,7 +8023,9 @@ ${INSTRUCCIONES_FORMATO_ASESOR}
     if(!form.categoria){ showToast('Elige la categoría del gasto.'); return false; }
     const { pcts, suma } = cartolaPctsDeForm(form);
     if(pcts && Math.round(suma) !== 100){ showToast('Las líneas de negocio tienen que sumar 100% (hoy suman ' + suma + '%) o quedar todas vacías.'); return false; }
-    const antes = { estado: mov.estado, categoria: mov.categoria, proyecto: mov.proyecto, detalle: mov.detalle };
+    const antes = { estado: mov.estado, categoria: mov.categoria, proyecto: mov.proyecto, detalle: mov.detalle, tipoCambio: mov.tipoCambio, tipoCambioAprox: mov.tipoCambioAprox };
+    const tcManual = Number(form.tipoCambio) || 0;
+    if(mov.moneda === 'USD' && tcManual > 0){ mov.tipoCambio = tcManual; delete mov.tipoCambioAprox; }
     mov.estado = 'clasificado'; mov.categoria = form.categoria; mov.proyecto = form.proyecto || '';
     mov.detalle = { proveedor: (form.proveedor || '').trim(), descripcion: (form.descripcion || '').trim(), pcts };
     const ok = await tarjetaAplicarEfectos(mov);
