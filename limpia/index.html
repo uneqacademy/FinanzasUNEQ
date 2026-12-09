@@ -3018,6 +3018,7 @@
       if(repararFlujoCuadreItau()) await saveKey('tesoreria', state.tesoreria, {silent:true});
       if(registrarTransferenciasMercadoPago()) await cartolaGuardarTodo();
       if(emparejarTraspasosGlobal()) await cartolaGuardarTodo();
+      if(enlazarSueldosGlobal()) await cartolaGuardarTodo();
       if(tarjetaIgnorarCuotas()) await tarjetaGuardarTodo();
       if(quitarAsignacionesIngresos()){
         await saveKey('ingresos', state.ingresos, {silent:true});
@@ -6957,6 +6958,7 @@ ${INSTRUCCIONES_FORMATO_ASESOR}
   }
   function cartolaReabrirMov(mov){
     cartolaQuitarEfectos(mov.id);
+    if(mov.global) mov.sinAutoEnlace = true;
     mov.estado = 'por_clasificar'; mov.tipo = null; mov.categoria = ''; mov.regla = null; mov.devengo = ''; mov.partes = null; mov.proyecto = ''; mov.detalle = null; mov.deudaInfo = null; mov.enlace = null;
   }
 
@@ -6980,6 +6982,12 @@ ${INSTRUCCIONES_FORMATO_ASESOR}
       if(esCargo) state.gastos.forEach(g=>{
         if(g.origenCartola || g.enlaceCartola || g.monedaOriginal !== 'USD' || esMetodoTarjetaCredito(g.metodo)) return;
         if(Math.abs((Number(g.montoUSD)||0) - mov.montoUSD) < 0.005 && dias(g.fecha) <= 10) lista.push({ tipo:'gasto', id:g.id, dias:dias(g.fecha), etiqueta:`${fmtDate(g.fecha)} · ${g.proveedor || g.categoria} · ${fmtMoneyUSD(g.montoUSD)} (gasto)` });
+      });
+      if(esCargo) state.gastos.forEach(g=>{
+        if(!(g.origenPlantilla || g.origenSueldoDuenos) || g.estado !== 'Pendiente' || g.enlaceCartola || !g.fecha) return;
+        const pesos = Number(g.monto) || 0, meses = (Number(mov.fecha.slice(0,4)) - Number(g.fecha.slice(0,4))) * 12 + Number(mov.fecha.slice(5,7)) - Number(g.fecha.slice(5,7));
+        if(!(pesos > 0) || meses < 0 || meses > 1 || Math.abs(mov.cargo - pesos) / pesos > 0.08) return;
+        lista.push({ tipo:'fijo', id:g.id, dias: dias(g.fecha), etiqueta:`${cartolaMesLabel(g.fecha.slice(0,7))} · ${g.proveedor || g.categoria} · ${fmtMoney(g.monto)} (gasto fijo pendiente)` });
       });
       return lista.sort((a,b)=> a.dias - b.dias);
     }
@@ -7022,10 +7030,19 @@ ${INSTRUCCIONES_FORMATO_ASESOR}
     rec.enlaceCartola = mov.id;
     if(en.tipo === 'fijo'){
       // El gasto fijo pendiente queda pagado con este cargo del banco (la salida de flujo es la del banco, una sola vez).
+      if(mov.moneda === 'USD'){
+        // Pagado en dólares: el gasto fijo toma el valor real en pesos y la plata sale de la caja USD, no del flujo en pesos.
+        en.antes = {}; ['estado','montoPagado','boveda','fechaPago','monto','moneda','monedaOriginal','montoUSD','tipoCambio','metodo'].forEach(k=> en.antes[k] = rec[k] === undefined ? null : rec[k]);
+        Object.assign(rec, { estado:'Pagado', monto: mov.cargo, montoPagado: mov.cargo, boveda: null, fechaPago: mov.fecha, moneda:'USD', monedaOriginal:'USD', montoUSD: mov.montoUSD, tipoCambio: mov.tipoCambio, metodo:'Cuenta Global' });
+        state.tesoreria.movimientos = state.tesoreria.movimientos.filter(m=> m.origen !== `gastoprocesado:${rec.id}`);
+        state.tesoreriaUSD.movimientos = state.tesoreriaUSD.movimientos.filter(m=> m.origen !== `gastoprocesado:${rec.id}`);
+        state.tesoreriaUSD.movimientos.push({ id: uid('tesusd'), fecha: mov.fecha, tipo:'salida', monto: mov.montoUSD, descripcion: `Pago de "${rec.proveedor || rec.categoria}"`, origen: `gastoprocesado:${rec.id}` });
+        return;
+      }
       en.antes = { estado: rec.estado, montoPagado: rec.montoPagado, boveda: rec.boveda, fechaPago: rec.fechaPago };
-      rec.estado = 'Pagado'; rec.montoPagado = rec.monto; rec.boveda = 'operacion'; rec.fechaPago = mov.fecha;
+      rec.estado = 'Pagado'; rec.montoPagado = rec.monto; rec.boveda = mov.boveda || 'operacion'; rec.fechaPago = mov.fecha;
       state.tesoreria.movimientos = state.tesoreria.movimientos.filter(m=> m.origen !== `gastoprocesado:${rec.id}`);
-      state.tesoreria.movimientos.push({ id: uid('tes'), fecha: mov.fecha, boveda: 'operacion', tipo: 'salida', monto: mov.cargo, descripcion: `Pago de "${rec.proveedor || rec.categoria}" (cartola)`, origen: `gastoprocesado:${rec.id}` });
+      state.tesoreria.movimientos.push({ id: uid('tes'), fecha: mov.fecha, boveda: mov.boveda || 'operacion', tipo: 'salida', monto: mov.cargo, descripcion: `Pago de "${rec.proveedor || rec.categoria}" (cartola)`, origen: `gastoprocesado:${rec.id}` });
       return;
     }
     const origen = cartolaOrigenTesoreria(en.tipo, en.id);
@@ -7040,6 +7057,7 @@ ${INSTRUCCIONES_FORMATO_ASESOR}
         if(tipo === 'gasto' && mov && mov.enlace && mov.enlace.tipo === 'fijo' && mov.enlace.antes){
           Object.assign(r, mov.enlace.antes);
           state.tesoreria.movimientos = state.tesoreria.movimientos.filter(m=> m.origen !== `gastoprocesado:${r.id}`);
+          state.tesoreriaUSD.movimientos = state.tesoreriaUSD.movimientos.filter(m=> m.origen !== `gastoprocesado:${r.id}`);
           return;
         }
         const origen = cartolaOrigenTesoreria(tipo, r.id);
@@ -7431,6 +7449,25 @@ ${INSTRUCCIONES_FORMATO_ASESOR}
     });
     return n;
   }
+  // Un pago de Global a alguien que ya tiene un gasto fijo pendiente (mismo apellido o nombre y monto parecido) se enlaza solo,
+  // para no contar el sueldo dos veces. Si lo reabres, no se vuelve a enlazar solo.
+  function enlazarSueldosGlobal(){
+    const movs = (state.cartola && state.cartola.movimientos) || [];
+    const palabras = t=> String(t || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().split(/[^a-z]+/).filter(w=> w.length >= 4);
+    let n = 0;
+    movs.forEach(m=>{
+      if(!m.global || !(m.cargo > 0) || m.interno || m.sinAutoEnlace) return;
+      if(!(m.estado === 'por_clasificar' || (m.estado === 'clasificado' && m.tipo === 'gasto'))) return;
+      const enDesc = new Set(palabras(m.desc));
+      const cand = cartolaCandidatosEnlace(m).filter(c=>{ if(c.tipo !== 'fijo') return false; const g = state.gastos.find(x=> x.id === c.id); return !!g && palabras(g.proveedor).some(w=> enDesc.has(w)); });
+      if(cand.length !== 1) return;
+      cartolaQuitarEfectos(m.id);
+      cartolaSetClasificacion(m, 'enlazado', 'Enlazado con un registro manual: ' + cand[0].etiqueta, null);
+      m.enlace = { tipo:'fijo', id: cand[0].id }; m.detalle = null; m.deudaInfo = null; m.devengo = ''; m.partes = null; m.proyecto = '';
+      cartolaAplicarEfectos(m); n++;
+    });
+    return n;
+  }
   // Efectos de un traspaso o conversión de Global: mueve la caja en dólares y las bóvedas; nunca crea gasto ni ingreso.
   function globalAplicarInterno(mov){
     const entra = mov.abono > 0;
@@ -7492,6 +7529,8 @@ ${INSTRUCCIONES_FORMATO_ASESOR}
       nuevasTotal += nuevas + fusionadas; autoTotal += auto; repetidasTotal += repetidas;
       mensajes.push({ nivel: r.avisos.length ? 'aviso' : 'ok', texto: file.name + ' — ' + (r.provisoria ? 'PROVISORIA, ' : '') + 'cuenta ' + r.cuenta + ', ' + r.movs.length + ' movimientos (' + nuevas + ' nuevos' + (repetidas ? ', ' + repetidas + ' ya estaban' : '') + ', ' + auto + ' clasificados solos' + (fusionadas ? ', ' + fusionadas + ' reemplazan a los provisorios conservando su clasificación' : '') + (retiradas ? ', ' + retiradas + ' provisorios que el banco no confirmó se quitaron' : '') + ').' + (r.provisoria ? ' Cuando llegue la cartola oficial del mes, súbela: reemplaza esta.' : '') + (yaOficiales ? ' (' + yaOficiales + ' líneas ya estaban en la cartola oficial.)' : '') + (r.avisos.length ? ' ⚠ ' + r.avisos.join(' ') : '') });
     }
+    const enlazados = enlazarSueldosGlobal();
+    if(enlazados) mensajes.push({ nivel:'ok', texto: enlazados + ' pago' + (enlazados === 1 ? '' : 's') + ' de Global quedaron enlazados con su gasto fijo pendiente (no se cuenta dos veces).' });
     const emparejados = emparejarTraspasosGlobal();
     if(emparejados) mensajes.push({ nivel:'ok', texto: emparejados + ' abono' + (emparejados === 1 ? '' : 's') + ' en Itaú venían de Global66: quedaron como traspaso, no como venta.' });
     state.cartolaMensajes = mensajes;
@@ -7772,8 +7811,9 @@ ${INSTRUCCIONES_FORMATO_ASESOR}
         const arch = archivos.filter(a=> a.cuenta === cu && a.desde <= corte).sort((a,b)=> a.desde.localeCompare(b.desde));
         const ult = arch[arch.length-1];
         // Global entrega todo el historial junto: su saldo a la fecha de corte se calcula con los movimientos
-        banco += ult.global ? (Number(ult.saldoAnterior)||0) + c.movimientos.filter(m=> m.cuenta === cu && m.fecha <= corte).reduce((s,m)=> s + m.abono - m.cargo, 0) : (Number(ult.saldoFinal)||0);
-        if(ult.desde.slice(0,7) !== ym && !(ult.global && ult.hasta.slice(0,7) >= ym)) sinCartola.push(cu);
+        // una cuenta cerrada queda en $0 para el flujo: su sobregiro pasó a deuda
+        banco += ult.cerrada ? 0 : ult.global ? (Number(ult.saldoAnterior)||0) + c.movimientos.filter(m=> m.cuenta === cu && m.fecha <= corte).reduce((s,m)=> s + m.abono - m.cargo, 0) : (Number(ult.saldoFinal)||0);
+        if(!ult.cerrada && ult.desde.slice(0,7) !== ym && !(ult.global && ult.hasta.slice(0,7) >= ym)) sinCartola.push(cu);
         inicial += (Number(arch[0].saldoAnterior)||0) + c.movimientos.filter(m=> m.cuenta === cu && dc && m.fecha < dc).reduce((s,m)=> s + m.abono - m.cargo, 0);
       });
       const app = saldoIni + opMovs.filter(m=> m.fecha <= corte).reduce((s,m)=> s + signo(m), 0);
