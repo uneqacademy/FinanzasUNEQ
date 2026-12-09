@@ -7393,7 +7393,7 @@ ${INSTRUCCIONES_FORMATO_ASESOR}
         const mov = { ...m, abono: entra ? clp : 0, cargo: entra ? 0 : clp, estado:'por_clasificar', tipo:null, categoria:'', regla:null };
         const fijar = (tipo, categoria, detalle)=>{ cartolaSetClasificacion(mov, tipo, categoria, null); mov.detalle = detalle || null; };
         if(mov.interno) fijar('traspaso', mov.interno === 'conversion' ? 'Conversión de moneda' : mov.interno === 'itau' ? 'Traspaso a Itaú' : 'Traspaso entre cuentas Global');
-        else if(mov.tipoGlobal === 'PAYIN_WIRE' && /hotmart/.test(cartolaNorm(mov.desc))) fijar('ingreso', 'Ventas de InfoProductos', { medioPago:'Hotmart' });
+        else if(mov.tipoGlobal === 'PAYIN_WIRE' && /hotmart/.test(cartolaNorm(mov.desc))) fijar('ingreso', 'Cobro de Hotmart (no es venta nueva)', { medioPago:'Hotmart' });
         else if(mov.tipoGlobal === 'EXCHANGE_FEE') fijar('gasto', CAT_GASTO_FINANCIERO, { metodo: 'Cuenta Global' });
         else if(mov.tipoGlobal === 'COBRO_PARTNER_IN') fijar('gasto', 'Comisiones de Pasarelas (Stripe/Hotmart)', { metodo: 'Cuenta Global' });
         else {
