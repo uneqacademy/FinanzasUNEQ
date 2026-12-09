@@ -3665,17 +3665,28 @@
     return m === 'Tarjeta de Crédito Nacional' || m === 'Tarjeta de Crédito Internacional' || m === 'Tarjeta de Crédito';
   }
   // Dólar observado del día (o del último día hábil anterior). 0 si no se pudo obtener.
+  // El servicio (mindicador.cl) a veces tarda más de 30 segundos: se guarda cada dólar obtenido en este navegador, se reutiliza el que ya
+  // se usó en otra compra del mismo día, se espera hasta 20 s por intento y solo se retrocede un día cuando ese día no tiene dato (fin de semana).
   async function obtenerDolarDelDia(fechaISO){
+    const clave = 'fa_dolar_' + fechaISO;
+    try{ const c = Number(localStorage.getItem(clave)); if(c > 0) return c; }catch(e){}
+    const usado = [...(state.gastos || []).filter(g=> g.fecha === fechaISO && g.monedaOriginal === 'USD'), ...((state.cartola && state.cartola.tarjetaMovs) || []).filter(m=> m.fecha === fechaISO && m.moneda === 'USD')]
+      .map(x=> Number(x.tipoCambio)).find(v=> v > 0);
+    if(usado) return usado;
     let fecha = new Date(fechaISO + 'T00:00:00');
-    for(let intento = 0; intento < 5; intento++){
+    let retrocesos = 0, fallas = 0;
+    while(retrocesos < 5 && fallas < 3){
       const dd = `${String(fecha.getDate()).padStart(2,'0')}-${String(fecha.getMonth()+1).padStart(2,'0')}-${fecha.getFullYear()}`;
       try{
-        const resp = await Promise.race([fetch(`https://mindicador.cl/api/dolar/${dd}`), new Promise((_, rej)=> setTimeout(()=> rej(new Error('tiempo agotado')), 7000))]);
+        const resp = await Promise.race([fetch(`https://mindicador.cl/api/dolar/${dd}`), new Promise((_, rej)=> setTimeout(()=> rej(new Error('tiempo agotado')), 20000))]);
+        if(resp.status === 404){ fecha.setDate(fecha.getDate() - 1); retrocesos++; continue; }
         if(!resp.ok) throw new Error('status ' + resp.status);
         const j = await resp.json();
-        if(!j.serie || !j.serie.length) throw new Error('sin datos');
-        return Number(j.serie[0].valor) || 0;
-      } catch(e){ fecha.setDate(fecha.getDate() - 1); }
+        if(!j.serie || !j.serie.length){ fecha.setDate(fecha.getDate() - 1); retrocesos++; continue; }
+        const v = Number(j.serie[0].valor) || 0;
+        if(v > 0){ try{ localStorage.setItem(clave, String(v)); }catch(e){} }
+        return v;
+      } catch(e){ fallas++; }
     }
     return 0;
   }
@@ -7771,6 +7782,7 @@ ${INSTRUCCIONES_FORMATO_ASESOR}
   async function tarjetaAplicarEfectosLote(movs){
     const fallidos = []; let error = '';
     const fechas = [...new Set(movs.filter(m=> m.estado === 'clasificado' && m.moneda === 'USD' && !(m.tipoCambio > 0)).map(m=> m.fecha))];
+    if(fechas.length) showToast(`Buscando el dólar de ${fechas.length === 1 ? 'esa fecha' : fechas.length + ' fechas'} (el servicio puede tardar hasta un minuto)…`);
     await Promise.all(fechas.map(f=> dolarDelDiaCache(f)));
     for(const mov of movs){
       tarjetaQuitarEfectos(mov.id);
