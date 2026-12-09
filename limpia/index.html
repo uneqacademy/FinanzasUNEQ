@@ -1533,6 +1533,27 @@
     }
     return cambio;
   }
+  // Las transferencias "Transf. De 77438998-9 Agencia" son plata de ventas de los programas cobradas por Mercado Pago (no traspasos entre cuentas):
+  // la regla pasa a Ingreso y las líneas que habían quedado como traspaso se registran como ingreso (flujo) con medio de pago Mercado Pago.
+  function registrarTransferenciasMercadoPago(){
+    const c = state.cartola; if(!c) return false;
+    let cambio = false;
+    let regla = (c.reglas || []).find(r=> r.patron === '77438998-9');
+    if(regla && regla.tipo === 'traspaso'){
+      regla.tipo = 'ingreso'; regla.categoria = 'Ventas de InfoProductos'; regla.detalle = { medioPago:'Mercado Pago' }; cambio = true;
+    }
+    const nuevos = [];
+    c.movimientos.forEach(m=>{
+      if(m.estado !== 'traspaso' || !(m.abono > 0) || !/77438998-9/.test(m.desc || '')) return;
+      // si ya anotaste ese ingreso a mano (mismo día y monto, sin vínculo con la cartola) no se vuelve a registrar
+      if(state.ingresos.some(i=> !i.origenCartola && i.fecha === m.fecha && Number(i.monto) === m.abono)) return;
+      cartolaSetClasificacion(m, 'ingreso', 'Ventas de InfoProductos', regla ? regla.id : null);
+      m.detalle = { descripcion: m.desc, medioPago:'Mercado Pago' }; m.proyecto = '';
+      nuevos.push(m); cambio = true;
+    });
+    nuevos.forEach(m=> cartolaAplicarEfectos(m));
+    return cambio;
+  }
   function quitarAsignacionesIngresos(){
     let cambio = false;
     const esPct = k=> k.indexOf('pct_') === 0;
@@ -2995,6 +3016,7 @@
       if(cerrarCuenta5994()) await saveKey('cartola', state.cartola, {silent:true});
       if(repararIdsRepetidosCartola()) await cartolaGuardarTodo();
       if(repararFlujoCuadreItau()) await saveKey('tesoreria', state.tesoreria, {silent:true});
+      if(registrarTransferenciasMercadoPago()) await cartolaGuardarTodo();
       if(quitarAsignacionesIngresos()){
         await saveKey('ingresos', state.ingresos, {silent:true});
         await saveKey('cartola', state.cartola, {silent:true});
@@ -6672,7 +6694,7 @@ ${INSTRUCCIONES_FORMATO_ASESOR}
     { patron:'com mantencion', tipo:'gasto', categoria:CAT_GASTO_FINANCIERO },
     { patron:'impuesto al valor agregado', tipo:'gasto', categoria:CAT_GASTO_FINANCIERO },
     { patron:'agencia uneq', tipo:'traspaso' },
-    { patron:'77438998-9', tipo:'traspaso' }, // RUT de la propia empresa: transferencias entre tus cuentas
+    { patron:'77438998-9', tipo:'ingreso', categoria:'Ventas de InfoProductos', detalle:{ medioPago:'Mercado Pago' } }, // transferencias desde Mercado Pago: ventas de los programas
     { patron:'abono compra/venta div', tipo:'ingreso', categoria:CAT_INGRESO_OTROS },
     { patron:'chatgpt', tipo:'gasto', categoria:'Software/Suscripciones' },
     { patron:'chat gpt', tipo:'gasto', categoria:'Software/Suscripciones' },
