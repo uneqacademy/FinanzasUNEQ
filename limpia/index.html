@@ -3017,6 +3017,7 @@
       if(repararIdsRepetidosCartola()) await cartolaGuardarTodo();
       if(repararFlujoCuadreItau()) await saveKey('tesoreria', state.tesoreria, {silent:true});
       if(registrarTransferenciasMercadoPago()) await cartolaGuardarTodo();
+      if(tarjetaIgnorarCuotas()) await tarjetaGuardarTodo();
       if(quitarAsignacionesIngresos()){
         await saveKey('ingresos', state.ingresos, {silent:true});
         await saveKey('cartola', state.cartola, {silent:true});
@@ -7748,13 +7749,32 @@ ${INSTRUCCIONES_FORMATO_ASESOR}
         libres.delete(o); conservadas++;
       } else {
         tarjetaQuitarEfectos(p.id);
-        if(!o) quitadas++; else libres.delete(o);
+        if(!o){ if(p.estado !== 'ignorado') quitadas++; } else libres.delete(o);
       }
     });
     const ids = new Set(provs.map(p=> p.id));
     c.tarjetaMovs = c.tarjetaMovs.filter(m=> !ids.has(m.id));
     c.tarjetaArchivos = c.tarjetaArchivos.filter(a=> !(a.provisoria && a.tipo === r.tipo && !c.tarjetaMovs.some(m=> m.prov && m.tarjeta === r.tipo)));
     return { conservadas, quitadas };
+  }
+  // Una compra en cuotas se registra UNA vez, por el total, en la fecha de compra (estado oficial). Las líneas "1-03 CUOTA" de la consulta
+  // provisoria son el cobro de una cuota: si la compra total ya está, se marcan como ignoradas para no contar dos veces el gasto ni la deuda.
+  function tarjetaIgnorarCuotas(){
+    const movs = (state.cartola && state.cartola.tarjetaMovs) || [];
+    const primera = t=> cartolaNorm(t).split(/[^a-z0-9]+/)[0] || '';
+    let n = 0;
+    movs.forEach(m=>{
+      if(!m.prov || m.tarjeta !== 'nacional' || m.estado === 'ignorado') return;
+      const c = String(m.desc || '').match(/(\d+)\s*-\s*(\d+)\s*cuota/i);
+      const total = c ? Number(c[2]) : 0;
+      if(!(total > 1)) return;
+      const compra = movs.find(o=> !o.prov && o.tarjeta === m.tarjeta && o.fecha === m.fecha && primera(o.desc) === primera(m.desc) && Math.abs(Math.abs(Number(o.monto) || 0) / total - Math.abs(Number(m.monto) || 0)) <= 1);
+      if(!compra) return;
+      if(m.estado === 'clasificado') tarjetaQuitarEfectos(m.id);
+      m.estado = 'ignorado'; m.categoria = 'Cuota ' + c[1] + ' de ' + total + ' de una compra ya registrada por el total'; m.detalle = null; m.proyecto = ''; m.regla = null;
+      n++;
+    });
+    return n;
   }
   function parseEstadoTarjeta(buffer){
     if(typeof XLSX === 'undefined') return { ok:false, error:'No se pudo cargar el lector de Excel. Revisa tu conexión y recarga la página.' };
@@ -7879,6 +7899,8 @@ ${INSTRUCCIONES_FORMATO_ASESOR}
       rl.fallidos.forEach(m=>{ m.estado = 'por_clasificar'; m.categoria = ''; m.detalle = null; });
       if(rl.fallidos.length) mensajes.push({ nivel:'error', texto: rl.error + ` (${rl.fallidos.length} quedaron por clasificar)` });
     }
+    const cuotas = tarjetaIgnorarCuotas();
+    if(cuotas) mensajes.push({ nivel:'ok', texto: cuotas + ' cuota' + (cuotas === 1 ? '' : 's') + ' de compras ya registradas por el total quedaron ignoradas (no suman gasto ni deuda otra vez).' });
     state.tarjetaMensajes = mensajes;
     await tarjetaGuardarTodo();
     showToast(nuevas > 0 ? `Estados de tarjeta cargados: ${nuevas} movimientos nuevos.` : 'Esos estados ya estaban cargados — no se duplicó nada.');
