@@ -3017,6 +3017,7 @@
       if(repararIdsRepetidosCartola()) await cartolaGuardarTodo();
       if(repararFlujoCuadreItau()) await saveKey('tesoreria', state.tesoreria, {silent:true});
       if(registrarTransferenciasMercadoPago()) await cartolaGuardarTodo();
+      if(emparejarTraspasosGlobal()) await cartolaGuardarTodo();
       if(tarjetaIgnorarCuotas()) await tarjetaGuardarTodo();
       if(quitarAsignacionesIngresos()){
         await saveKey('ingresos', state.ingresos, {silent:true});
@@ -3233,8 +3234,8 @@
     // en que realmente se termine de pagar, no antes. Se excluyen a propósito las transferencias INTERNAS
     // entre bóvedas (distribución del Profit First, reserva, saldo de Día Cero) — esas no son plata nueva
     // entrando o saliendo del negocio, solo se mueve de un cofre a otro.
-    const PREFIJOS_ENTRADA_FLUJO = ['ingreso:', 'giro:', 'sobregiro:'];
-    const PREFIJOS_SALIDA_FLUJO = ['gasto:', 'gastoprocesado:', 'pagodeuda:', 'pagoctapagar:', 'pagoimpuesto:', 'cartola:'];
+    const PREFIJOS_ENTRADA_FLUJO = ['ingreso:', 'giro:', 'sobregiro:', 'conversion:'];
+    const PREFIJOS_SALIDA_FLUJO = ['gasto:', 'gastoprocesado:', 'pagodeuda:', 'pagoctapagar:', 'pagoimpuesto:', 'cartola:', 'conversion:'];
     state.tesoreria.movimientos.forEach(mov=>{
       if(!mov.fecha || !esMovimientoVigente(mov)) return;
       const d = new Date(mov.fecha+'T00:00:00');
@@ -3284,8 +3285,8 @@
   // prorrateados de una venta (esos no tienen bóveda, nunca generan un movimiento) ni un Sueldo Pendiente
   // (recién aparece el mes en que de verdad se "Procesa" su pago).
   function getDetalleFlujoMes(anio, mesIdx){
-    const PREFIJOS_ENTRADA_FLUJO = ['ingreso:', 'giro:', 'sobregiro:'];
-    const PREFIJOS_SALIDA_FLUJO = ['gasto:', 'gastoprocesado:', 'pagodeuda:', 'pagoctapagar:', 'pagoimpuesto:', 'cartola:'];
+    const PREFIJOS_ENTRADA_FLUJO = ['ingreso:', 'giro:', 'sobregiro:', 'conversion:'];
+    const PREFIJOS_SALIDA_FLUJO = ['gasto:', 'gastoprocesado:', 'pagodeuda:', 'pagoctapagar:', 'pagoimpuesto:', 'cartola:', 'conversion:'];
     const ingresos = [];
     const gastos = [];
     state.tesoreria.movimientos.forEach(mov=>{
@@ -6975,6 +6976,13 @@ ${INSTRUCCIONES_FORMATO_ASESOR}
     const monto = esCargo ? mov.cargo : mov.abono;
     const dias = f=> Math.abs((new Date(f + 'T00:00:00') - new Date(mov.fecha + 'T00:00:00')) / 86400000);
     const lista = [];
+    if(mov.moneda === 'USD'){
+      if(esCargo) state.gastos.forEach(g=>{
+        if(g.origenCartola || g.enlaceCartola || g.monedaOriginal !== 'USD' || esMetodoTarjetaCredito(g.metodo)) return;
+        if(Math.abs((Number(g.montoUSD)||0) - mov.montoUSD) < 0.005 && dias(g.fecha) <= 10) lista.push({ tipo:'gasto', id:g.id, dias:dias(g.fecha), etiqueta:`${fmtDate(g.fecha)} · ${g.proveedor || g.categoria} · ${fmtMoneyUSD(g.montoUSD)} (gasto)` });
+      });
+      return lista.sort((a,b)=> a.dias - b.dias);
+    }
     if(esCargo){
       state.gastos.forEach(g=>{
         if(g.origenCartola || g.enlaceCartola || g.origenPagoDeuda || g.boveda !== 'operacion' || g.monedaOriginal === 'USD') return;
@@ -7074,10 +7082,13 @@ ${INSTRUCCIONES_FORMATO_ASESOR}
     state.tesoreria.movimientos = state.tesoreria.movimientos.filter(m=> !String(m.origen||'').startsWith(`cartola:${movId}:`));
     state.ingresos.filter(i=> i.origenCartola === movId).forEach(i=> removeTesoreriaIngreso(i.id));
     state.ingresos = state.ingresos.filter(i=> i.origenCartola !== movId);
+    state.tesoreriaUSD.movimientos = state.tesoreriaUSD.movimientos.filter(m=> !String(m.origen||'').startsWith(`cartola:${movId}:`));
+    state.tesoreria.movimientos = state.tesoreria.movimientos.filter(m=> !String(m.origen||'').startsWith(`conversion:${movId}:`) && !String(m.origen||'').startsWith(`boveda:${movId}:`));
   }
   // Crea el gasto/ingreso que corresponde a una línea ya clasificada (y quita lo anterior, si había).
   function cartolaAplicarEfectos(mov){
     cartolaQuitarEfectos(mov.id);
+    if(mov.global && mov.interno && mov.estado === 'traspaso'){ globalAplicarInterno(mov); return; }
     if(mov.estado !== 'clasificado') return;
     const nombre = cartolaNombreCorto(mov.desc);
     if(mov.tipo === 'gasto' && mov.cargo > 0){
@@ -7101,6 +7112,9 @@ ${INSTRUCCIONES_FORMATO_ASESOR}
       registrarPagoDeudaAuto(di.deudaId, { fecha: mov.fecha, capital: di.capital, interes: di.interes, mora: di.mora, origenCartola: mov.id });
     } else if(mov.tipo === 'giro_linea' && mov.abono > 0 && mov.deudaInfo){
       registrarGiroDeudaAuto(mov.deudaInfo.deudaId, { fecha: mov.fecha, monto: mov.abono, origenCartola: mov.id });
+    } else if(mov.tipo === 'ingreso' && mov.abono > 0 && mov.moneda === 'USD'){
+      // Cobro en dólares: solo entra a la caja USD (la venta ya está en el Estado de Resultados por el Registro de Ventas).
+      state.tesoreriaUSD.movimientos.push({ id: uid('tesusd'), fecha: mov.fecha, tipo: 'entrada', monto: mov.montoUSD, descripcion: `${mov.categoria} — ${nombre}`, origen: `cartola:${mov.id}:usd` });
     } else if(mov.tipo === 'ingreso' && mov.abono > 0){
       cartolaAsegurarCategoria(state.config.categoriasIngresos, mov.categoria);
       const ingreso = {
@@ -7111,7 +7125,7 @@ ${INSTRUCCIONES_FORMATO_ASESOR}
       // Entra directo a Operación (no pasa por el reparto Profit First) si cuenta para el flujo.
       if(esIngresoFlujo(ingreso)){
         state.tesoreria.movimientos.push({
-          id: uid('tes'), fecha: mov.fecha, boveda: 'operacion', tipo: 'entrada', monto: mov.abono,
+          id: uid('tes'), fecha: mov.fecha, boveda: mov.boveda || 'operacion', tipo: 'entrada', monto: mov.abono,
           descripcion: `${mov.categoria} — ${nombre}`, origen: `ingreso:${ingreso.id}`
         });
       }
@@ -7128,9 +7142,17 @@ ${INSTRUCCIONES_FORMATO_ASESOR}
     const gasto = {
       id: uid('gas'), fecha: mismoMes ? mov.fecha : `${ym}-01`, proveedor: (detalle && detalle.proveedor) || nombre,
       descripcion: ((detalle && detalle.descripcion) || `Cartola ${mov.cuenta}: ${nombre}`) + (nota ? ` — ${nota}` : '') + (mismoMes ? '' : ` (devengado en ${ym}, pagado el ${fmtDate(mov.fecha)})`),
-      categoria, monto, metodo: (detalle && detalle.metodo) || 'Cargo Automático Cuenta Corriente', moneda: 'CLP', boveda: 'operacion', origenCartola: mov.id, origenParte: parteId || null, proyecto: proyecto || '',
+      categoria, monto, metodo: (detalle && detalle.metodo) || (mov.global ? 'Cuenta Global' : 'Cargo Automático Cuenta Corriente'), moneda: 'CLP', boveda: mov.boveda || 'operacion', origenCartola: mov.id, origenParte: parteId || null, proyecto: proyecto || '',
       ...((detalle && detalle.pcts) || {})
     };
+    if(mov.moneda === 'USD'){
+      // Gasto pagado en dólares: Estado de Resultados en pesos (dólar del día) y salida de la caja USD, sin tocar el flujo en pesos.
+      Object.assign(gasto, { moneda: 'USD', monedaOriginal: 'USD', montoUSD: mov.montoUSD, tipoCambio: mov.tipoCambio, boveda: null, metodo: 'Cuenta Global' });
+      state.gastos.push(gasto);
+      if(mismoMes) syncTesoreriaGastoUSD(gasto);
+      else state.tesoreriaUSD.movimientos.push({ id: uid('tesusd'), fecha: mov.fecha, tipo: 'salida', monto: mov.montoUSD, descripcion: `Pago de "${nombre}" (${ym})`, origen: `cartola:${mov.id}:usd` });
+      return;
+    }
     if(mismoMes){
       state.gastos.push(gasto);
       syncTesoreriaGasto(gasto);
@@ -7138,7 +7160,7 @@ ${INSTRUCCIONES_FORMATO_ASESOR}
       gasto.estado = 'Pagado'; gasto.montoPagado = monto; gasto.fechaPago = mov.fecha;
       state.gastos.push(gasto);
       state.tesoreria.movimientos.push({
-        id: uid('tes'), fecha: mov.fecha, boveda: 'operacion', tipo: 'salida', monto,
+        id: uid('tes'), fecha: mov.fecha, boveda: mov.boveda || 'operacion', tipo: 'salida', monto,
         descripcion: `Pago de "${nombre}" (${ym})`, origen: `gastoprocesado:${gasto.id}`
       });
     }
@@ -7284,6 +7306,7 @@ ${INSTRUCCIONES_FORMATO_ASESOR}
       saveKey('gastos', state.gastos),
       saveKey('ingresos', state.ingresos),
       saveKey('tesoreria', state.tesoreria, {silent:true}),
+      saveKey('tesoreriaUSD', state.tesoreriaUSD, {silent:true}),
       saveKey('config', state.config, {silent:true}),
       saveKey('deudas', state.deudas, {silent:true})
     ]);
@@ -7301,10 +7324,131 @@ ${INSTRUCCIONES_FORMATO_ASESOR}
     ]);
   }
 
+  // ---- Cuenta Global (Global66) ----
+  // El archivo .json trae, por cuenta, los movimientos tal como los entrega Global66. Reglas: Hotmart entra en dólares (solo caja
+  // USD); los pagos en dólares son gasto (convertido al dólar del día) y salen de la caja USD; la conversión a pesos entra al flujo;
+  // lo que va a Itaú o entre cuentas propias es traspaso; Impuestos, Ganancias y Sueldo Socios son bóvedas.
+  function globalBoveda(nombre){
+    const n = cartolaNorm(nombre);
+    return /impuesto/.test(n) ? 'impuestos' : /ganancia/.test(n) ? 'ganancia' : /sueldo/.test(n) ? 'sueldoDuenos' : 'operacion';
+  }
+  const GLOBAL_TIPOS_DESC = { PAYIN_WIRE:'Depósito recibido', EXCHANGE:'Conversión de moneda', EXCHANGE_FEE:'Comisión de conversión', COBRO_PARTNER_IN:'Comisión por depósito recibido', BANK_TRANSFER:'Transferencia', P2P_PAYMENT:'Pago Global66', BALANCE_TRANSFER:'Traspaso entre cuentas', OTHER_SENT:'Envío entre cuentas', OTHER_RECEIVED:'Recibido entre cuentas' };
+  function parseGlobal66(data){
+    if(!data || data.fuente !== 'global66' || !Array.isArray(data.cuentas)) return { ok:false, error:'No es un archivo de la cuenta Global66.' };
+    const cuentas = [];
+    data.cuentas.forEach(c=>{
+      if(!(c.movimientos || []).length) return;
+      const moneda = String(c.moneda || '').toUpperCase();
+      const boveda = globalBoveda(c.nombre);
+      const cuenta = moneda === 'USD' ? 'Global USD' : boveda === 'operacion' ? 'Global CLP' : 'Global ' + c.nombre;
+      let neto = 0;
+      const movs = [];
+      c.movimientos.forEach(x=>{
+        if(!/^(PAID|ACCEPTED_BY_INITIATOR|COMPLETED|RELEASED)$/.test(x.status || '')) return;
+        const entra = x.typeMovement === 'DEPOSIT';
+        const importe = Math.abs(Number(x.amount) || 0);
+        if(!importe) return;
+        neto += entra ? importe : -importe;
+        const quien = String(x.otherPartyName || '').trim();
+        const desc = [GLOBAL_TIPOS_DESC[x.type] || x.type, quien, x.comment || '', moneda === 'USD' ? 'US$' + importe.toFixed(2) : ''].filter(v=> v).join(' · ');
+        let interno = '';
+        if(x.type === 'EXCHANGE') interno = 'conversion';
+        else if(x.type === 'BALANCE_TRANSFER') interno = 'boveda';
+        else if(x.type === 'OTHER_SENT' || x.type === 'OTHER_RECEIVED') interno = /agencia uneq/.test(cartolaNorm(quien)) ? 'boveda' : '';
+        else if(x.type === 'BANK_TRANSFER' && !entra && /^agencia/.test(cartolaNorm(quien))) interno = 'itau';
+        movs.push({
+          id: 'gl_' + c.id + '_' + (x.partnerId || x.id) + '_' + (entra ? 'e' : 's'), cuenta, fecha: new Date(Number(x.date)).toLocaleDateString('en-CA', { timeZone:'America/Santiago' }),
+          oper: String(x.partnerId || x.id || ''), desc, saldo: 0, global: true, boveda, tipoGlobal: x.type, interno,
+          moneda: moneda === 'USD' ? 'USD' : 'CLP', importe, entra
+        });
+      });
+      cuentas.push({ cuenta, boveda, moneda: moneda === 'USD' ? 'USD' : 'CLP', monedaOriginal: moneda, saldo: Number(c.saldo) || 0, neto, movs });
+    });
+    if(!cuentas.length) return { ok:false, error:'El archivo no trae movimientos.' };
+    return { ok:true, cuentas };
+  }
+  async function importarGlobal66(file, mensajes){
+    let r;
+    try{ r = parseGlobal66(JSON.parse(await file.text())); } catch(e){ mensajes.push({ nivel:'error', texto: file.name + ': no se pudo leer el archivo.' }); return 0; }
+    if(!r.ok){ mensajes.push({ nivel:'error', texto: file.name + ': ' + r.error }); return 0; }
+    // dólar del día de cada movimiento en USD
+    const dolares = {};
+    for(const m of r.cuentas.flatMap(c=> c.movs).filter(m=> m.moneda === 'USD')){
+      if(dolares[m.fecha]) continue;
+      let tc = await obtenerDolarDelDia(m.fecha);
+      if(!(tc > 0)) tc = dolarAproximado(m.fecha);
+      if(!(tc > 0)){ mensajes.push({ nivel:'error', texto: file.name + ': no pude obtener el dólar del ' + fmtDate(m.fecha) + '. Inténtalo de nuevo en un rato.' }); return 0; }
+      dolares[m.fecha] = tc;
+    }
+    const existentes = new Set(state.cartola.movimientos.map(m=> m.id));
+    let total = 0;
+    r.cuentas.forEach(c=>{
+      if(c.monedaOriginal !== 'CLP' && c.monedaOriginal !== 'USD'){ mensajes.push({ nivel:'aviso', texto: file.name + ': la cuenta en ' + c.monedaOriginal + ' tiene movimientos y la app solo lee pesos y dólares.' }); return; }
+      let nuevas = 0;
+      c.movs.slice().sort((a,b)=> a.fecha.localeCompare(b.fecha)).forEach(x=>{
+        if(existentes.has(x.id)) return;
+        const { importe, entra, ...m } = x;
+        if(m.moneda === 'USD'){ m.montoUSD = importe; m.tipoCambio = dolares[m.fecha]; }
+        const clp = m.moneda === 'USD' ? Math.round(importe * m.tipoCambio) : Math.round(importe);
+        const mov = { ...m, abono: entra ? clp : 0, cargo: entra ? 0 : clp, estado:'por_clasificar', tipo:null, categoria:'', regla:null };
+        const fijar = (tipo, categoria, detalle)=>{ cartolaSetClasificacion(mov, tipo, categoria, null); mov.detalle = detalle || null; };
+        if(mov.interno) fijar('traspaso', mov.interno === 'conversion' ? 'Conversión de moneda' : mov.interno === 'itau' ? 'Traspaso a Itaú' : 'Traspaso entre cuentas Global');
+        else if(mov.tipoGlobal === 'PAYIN_WIRE' && /hotmart/.test(cartolaNorm(mov.desc))) fijar('ingreso', 'Cobro de Hotmart (no es venta nueva)', { medioPago:'Hotmart' });
+        else if(mov.tipoGlobal === 'EXCHANGE_FEE') fijar('gasto', CAT_GASTO_FINANCIERO, { metodo: 'Cuenta Global' });
+        else if(mov.tipoGlobal === 'COBRO_PARTNER_IN') fijar('gasto', 'Comisiones de Pasarelas (Stripe/Hotmart)', { metodo: 'Cuenta Global' });
+        else {
+          const regla = cartolaBuscarRegla(mov);
+          if(regla && (regla.tipo === 'gasto' || regla.tipo === 'ingreso')){ cartolaSetClasificacion(mov, regla.tipo, regla.categoria, regla.id); mov.detalle = regla.detalle ? { ...regla.detalle, metodo: 'Cuenta Global' } : null; }
+        }
+        state.cartola.movimientos.push(mov);
+        cartolaAplicarEfectos(mov);
+        nuevas++;
+      });
+      total += nuevas;
+      const fechas = c.movs.map(m=> m.fecha).sort();
+      const anterior = Math.round((c.saldo - c.neto) * 100) / 100;
+      const avisos = Math.abs(anterior) >= 1 ? ['Los movimientos del archivo no suman el saldo de la cuenta (diferencia ' + (c.moneda === 'USD' ? fmtMoneyUSD(anterior) : fmtMoney(anterior)) + ').'] : [];
+      state.cartola.archivos = state.cartola.archivos.filter(a=> a.cuenta !== c.cuenta);
+      state.cartola.archivos.push({ nombre: file.name, cuenta: c.cuenta, desde: fechas[0], hasta: fechas[fechas.length - 1], saldoAnterior: anterior, saldoFinal: c.saldo, n: c.movs.length, avisos, cargadoEl: todayISO(), global: true, moneda: c.moneda, boveda: c.boveda });
+      mensajes.push({ nivel: avisos.length ? 'aviso' : 'ok', texto: file.name + ' — ' + c.cuenta + ': ' + c.movs.length + ' movimientos (' + nuevas + ' nuevos).' });
+    });
+    return total;
+  }
+  // Lo que sale de Global hacia Itaú llega con el mismo RUT que Mercado Pago: si calza en monto y fecha es traspaso, no una venta.
+  function emparejarTraspasosGlobal(){
+    const movs = (state.cartola && state.cartola.movimientos) || [];
+    const usados = new Set(movs.map(m=> m.parGlobal).filter(Boolean));
+    const dias = (a, b)=> Math.round((new Date(b + 'T00:00:00') - new Date(a + 'T00:00:00')) / 86400000);
+    let n = 0;
+    movs.filter(g=> g.global && g.interno === 'itau' && g.estado === 'traspaso' && !usados.has(g.id)).sort((a,b)=> a.fecha.localeCompare(b.fecha)).forEach(g=>{
+      const cand = movs.filter(m=> !m.global && !m.parGlobal && m.abono === g.cargo && /77438998-9/.test(m.desc || '') && dias(g.fecha, m.fecha) >= -1 && dias(g.fecha, m.fecha) <= 5)
+        .sort((a,b)=> Math.abs(dias(g.fecha, a.fecha)) - Math.abs(dias(g.fecha, b.fecha)));
+      const m = cand[0];
+      if(!m) return;
+      cartolaQuitarEfectos(m.id);
+      cartolaSetClasificacion(m, 'traspaso', 'Traspaso desde Global66', null);
+      m.detalle = null; m.proyecto = ''; m.parGlobal = g.id; n++;
+    });
+    return n;
+  }
+  // Efectos de un traspaso o conversión de Global: mueve la caja en dólares y las bóvedas; nunca crea gasto ni ingreso.
+  function globalAplicarInterno(mov){
+    const entra = mov.abono > 0;
+    if(mov.moneda === 'USD'){
+      state.tesoreriaUSD.movimientos.push({ id: uid('tesusd'), fecha: mov.fecha, tipo: entra ? 'entrada' : 'salida', monto: mov.montoUSD, descripcion: mov.desc, origen: 'cartola:' + mov.id + ':usd' });
+      return;
+    }
+    const monto = entra ? mov.abono : mov.cargo;
+    const poner = (boveda, tipo, origen)=> state.tesoreria.movimientos.push({ id: uid('tes'), fecha: mov.fecha, boveda, tipo, monto, descripcion: mov.desc, origen });
+    if(mov.interno === 'conversion') poner(mov.boveda, entra ? 'entrada' : 'salida', 'conversion:' + mov.id + ':c');
+    else if(mov.interno === 'boveda') poner(mov.boveda, entra ? 'entrada' : 'salida', 'boveda:' + mov.id + ':a');
+    else if(mov.interno === 'itau' && mov.boveda !== 'operacion'){ poner(mov.boveda, 'salida', 'boveda:' + mov.id + ':a'); poner('operacion', 'entrada', 'boveda:' + mov.id + ':b'); }
+  }
   async function importarCartolas(files){
     const mensajes = [];
     let nuevasTotal = 0, autoTotal = 0, repetidasTotal = 0;
     for(const file of files){
+      if(/\.json$/i.test(file.name)){ nuevasTotal += await importarGlobal66(file, mensajes); continue; }
       let buffer;
       try{ buffer = await file.arrayBuffer(); } catch(e){ mensajes.push({ nivel:'error', texto:`${file.name}: no se pudo leer el archivo.` }); continue; }
       const r = parseCartolaItau(buffer);
@@ -7348,6 +7492,8 @@ ${INSTRUCCIONES_FORMATO_ASESOR}
       nuevasTotal += nuevas + fusionadas; autoTotal += auto; repetidasTotal += repetidas;
       mensajes.push({ nivel: r.avisos.length ? 'aviso' : 'ok', texto: file.name + ' — ' + (r.provisoria ? 'PROVISORIA, ' : '') + 'cuenta ' + r.cuenta + ', ' + r.movs.length + ' movimientos (' + nuevas + ' nuevos' + (repetidas ? ', ' + repetidas + ' ya estaban' : '') + ', ' + auto + ' clasificados solos' + (fusionadas ? ', ' + fusionadas + ' reemplazan a los provisorios conservando su clasificación' : '') + (retiradas ? ', ' + retiradas + ' provisorios que el banco no confirmó se quitaron' : '') + ').' + (r.provisoria ? ' Cuando llegue la cartola oficial del mes, súbela: reemplaza esta.' : '') + (yaOficiales ? ' (' + yaOficiales + ' líneas ya estaban en la cartola oficial.)' : '') + (r.avisos.length ? ' ⚠ ' + r.avisos.join(' ') : '') });
     }
+    const emparejados = emparejarTraspasosGlobal();
+    if(emparejados) mensajes.push({ nivel:'ok', texto: emparejados + ' abono' + (emparejados === 1 ? '' : 's') + ' en Itaú venían de Global66: quedaron como traspaso, no como venta.' });
     state.cartolaMensajes = mensajes;
     if(nuevasTotal > 0 || mensajes.length) await cartolaGuardarTodo();
     showToast(nuevasTotal > 0 ? `Cartolas cargadas: ${nuevasTotal} movimientos nuevos (${autoTotal} clasificados solos).` : (repetidasTotal > 0 ? 'Esas cartolas ya estaban cargadas — no se duplicó nada.' : 'No se cargó ninguna cartola — revisa los mensajes.'));
@@ -7360,6 +7506,7 @@ ${INSTRUCCIONES_FORMATO_ASESOR}
     if(!mov){ showToast('No se encontró la línea.'); return; }
     if(form.enlazar) return await cartolaEnlazar(mov, form.enlazar);
     const tipo = form.tipo;
+    if(mov.moneda === 'USD' && (tipo === 'pago_deuda' || tipo === 'giro_linea' || tipo === 'dividido')){ showToast('Un movimiento en dólares se clasifica como gasto, ingreso, traspaso o ignorado.'); return; }
     let categoria = '';
     let deudaInfo = null;
     if(tipo === 'gasto'){
@@ -7615,20 +7762,22 @@ ${INSTRUCCIONES_FORMATO_ASESOR}
     const saldoIni = Number((state.tesoreria.saldosIniciales||{}).operacion) || 0;
     const diaCeroApp = saldoIni + state.tesoreria.movimientos.filter(m=> m.origen === 'dia-cero:operacion').reduce((s,m)=> s + signo(m), 0);
     const autoIds = new Set((state.deudas.giros||[]).filter(g=> g.origen === 'cobertura_aceptada').map(g=> 'giro:' + g.id));
-    const meses = [...new Set(c.archivos.map(a=> a.desde.slice(0,7)))].sort();
+    const archivos = c.archivos.filter(a=> a.moneda !== 'USD' && (!a.boveda || a.boveda === 'operacion'));
+    const meses = [...new Set(archivos.map(a=> a.desde.slice(0,7)))].sort();
     return meses.map(ym=>{
-      const corte = c.archivos.filter(a=> a.desde.slice(0,7) === ym).reduce((m,a)=> a.hasta > m ? a.hasta : m, '');
-      const cuentas = [...new Set(c.archivos.filter(a=> a.desde <= corte).map(a=> a.cuenta))];
+      const corte = archivos.filter(a=> a.desde.slice(0,7) === ym).reduce((m,a)=> a.hasta > m ? a.hasta : m, '');
+      const cuentas = [...new Set(archivos.filter(a=> a.desde <= corte).map(a=> a.cuenta))];
       let banco = 0, inicial = 0; const sinCartola = [];
       cuentas.forEach(cu=>{
-        const arch = c.archivos.filter(a=> a.cuenta === cu && a.desde <= corte).sort((a,b)=> a.desde.localeCompare(b.desde));
+        const arch = archivos.filter(a=> a.cuenta === cu && a.desde <= corte).sort((a,b)=> a.desde.localeCompare(b.desde));
         const ult = arch[arch.length-1];
-        banco += Number(ult.saldoFinal)||0;
-        if(ult.desde.slice(0,7) !== ym) sinCartola.push(cu);
+        // Global entrega todo el historial junto: su saldo a la fecha de corte se calcula con los movimientos
+        banco += ult.global ? (Number(ult.saldoAnterior)||0) + c.movimientos.filter(m=> m.cuenta === cu && m.fecha <= corte).reduce((s,m)=> s + m.abono - m.cargo, 0) : (Number(ult.saldoFinal)||0);
+        if(ult.desde.slice(0,7) !== ym && !(ult.global && ult.hasta.slice(0,7) >= ym)) sinCartola.push(cu);
         inicial += (Number(arch[0].saldoAnterior)||0) + c.movimientos.filter(m=> m.cuenta === cu && dc && m.fecha < dc).reduce((s,m)=> s + m.abono - m.cargo, 0);
       });
       const app = saldoIni + opMovs.filter(m=> m.fecha <= corte).reduce((s,m)=> s + signo(m), 0);
-      const lineas = c.movimientos.filter(m=> cuentas.includes(m.cuenta) && m.fecha <= corte && (!dc || m.fecha >= dc));
+      const lineas = c.movimientos.filter(m=> cuentas.includes(m.cuenta) && m.fecha <= corte && (!dc || m.fecha >= dc) && !(m.global && m.estado === 'traspaso' && m.interno && m.interno !== 'itau'));
       const causas = [];
       const sumar = (clave, etiqueta, estado)=>{
         const l = lineas.filter(m=> m.estado === estado);
@@ -8474,9 +8623,9 @@ ${INSTRUCCIONES_FORMATO_ASESOR}
         <div class="fa-card-title">Subir cartolas</div>
         <div class="fa-section-note">Puedes elegir varios archivos de una vez (de cualquier mes y de las dos cuentas). Si subes un mes que ya estaba, la app no duplica nada. La app lee el número de cuenta y el período desde el propio archivo. También acepta la consulta provisoria del banco ("Últimos movimientos"): queda marcada como PROVISORIA y se reemplaza sola cuando subes la cartola oficial del mes.</div>
         <div class="fa-form-actions">
-          <button type="button" class="fa-btn fa-btn-primary" data-action="abrir-cartola-file">Elegir cartolas (.xls)</button>
+          <button type="button" class="fa-btn fa-btn-primary" data-action="abrir-cartola-file">Elegir cartolas (.xls) o archivo Global66 (.json)</button>
         </div>
-        <input type="file" id="fa-import-cartola" data-action="import-cartola-file" accept=".xls,.xlsx" multiple style="display:none;">
+        <input type="file" id="fa-import-cartola" data-action="import-cartola-file" accept=".xls,.xlsx,.json" multiple style="display:none;">
         ${state.cartolaMensajes.length ? `<div style="margin-top:12px;">${state.cartolaMensajes.map(m=>`<div class="fa-hint" style="margin:3px 0; color:${m.nivel==='error'?'var(--expense)':(m.nivel==='aviso'?'#B7791F':'var(--ink-soft)')};">${m.nivel==='error'?'✖':(m.nivel==='aviso'?'⚠':'✓')} ${escapeHtml(m.texto)}</div>`).join('')}</div>` : ''}
       </div>
 
@@ -8498,8 +8647,8 @@ ${INSTRUCCIONES_FORMATO_ASESOR}
               <td>${escapeHtml(a.cuenta)}</td>
               <td>${fmtDate(a.desde)} – ${fmtDate(a.hasta)}${a.cerrada ? ' <span style="background:#E0E0E0; border-radius:6px; padding:1px 6px; font-size:11px; font-weight:700;">CUENTA CERRADA</span>' : ''}${a.provisoria ? ' <span style="background:#FFF3CD; border-radius:6px; padding:1px 6px; font-size:11px; font-weight:700;">PROVISORIA</span>' : ''}</td>
               <td class="num">${a.n}</td>
-              <td class="num">${fmtMoney(a.saldoAnterior)}</td>
-              <td class="num">${fmtMoney(a.saldoFinal)}</td>
+              <td class="num">${a.moneda === 'USD' ? fmtMoneyUSD(a.saldoAnterior) : fmtMoney(a.saldoAnterior)}</td>
+              <td class="num">${a.moneda === 'USD' ? fmtMoneyUSD(a.saldoFinal) : fmtMoney(a.saldoFinal)}</td>
               <td>${a.avisos.length ? `<span style="color:var(--expense);">⚠ ${escapeHtml(a.avisos.join(' '))}</span>` : `<span style="color:var(--income);">✓ Cuadra con el banco</span>`}</td>
               <td><button type="button" class="fa-icon-btn danger" data-action="eliminar-cartola" data-cuenta="${escapeHtml(a.cuenta)}" data-desde="${a.desde}">Eliminar</button></td>
             </tr>`).join('')}
@@ -8588,7 +8737,7 @@ ${INSTRUCCIONES_FORMATO_ASESOR}
               <td>${fmtDate(m.fecha)}</td><td>${m.cuenta}</td><td>${escapeHtml(m.desc)}${m.estado === 'deuda' ? ' <span class="fa-badge" style="background:#FFF3CD; color:#8A6D3B;">Deuda por procesar</span>' : ''}${cartolaCandidatosEnlace(m).length ? ' <span class="fa-badge" style="background:#E3F1FF; color:#1F5F9E;">Posible enlace</span>' : ''}</td>
               <td class="num" style="color:var(--income);">${m.abono ? fmtMoney(m.abono) : ''}</td>
               <td class="num" style="color:var(--expense);">${m.cargo ? fmtMoney(m.cargo) : ''}</td>
-              <td style="white-space:nowrap;"><button type="button" class="fa-btn fa-btn-primary" style="padding:3px 10px; font-size:12px;" data-action="cartola-clasificar-abrir" data-id="${m.id}">Clasificar…</button>${m.cargo > 0 ? ` <button type="button" class="fa-btn fa-btn-ghost" style="padding:3px 10px; font-size:12px;" data-action="cartola-dividir-abrir" data-id="${m.id}">Dividir…</button>` : ''}</td>
+              <td style="white-space:nowrap;"><button type="button" class="fa-btn fa-btn-primary" style="padding:3px 10px; font-size:12px;" data-action="cartola-clasificar-abrir" data-id="${m.id}">Clasificar…</button>${m.cargo > 0 && m.moneda !== 'USD' ? ` <button type="button" class="fa-btn fa-btn-ghost" style="padding:3px 10px; font-size:12px;" data-action="cartola-dividir-abrir" data-id="${m.id}">Dividir…</button>` : ''}</td>
             </tr>`;}).join('')}
           </tbody>
         </table></div>
