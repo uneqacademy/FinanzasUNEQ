@@ -1542,9 +1542,11 @@
     if(regla && regla.tipo === 'traspaso'){
       regla.tipo = 'ingreso'; regla.categoria = 'Ventas de InfoProductos'; regla.detalle = { medioPago:'Mercado Pago' }; cambio = true;
     }
+    // Corrección de una sola vez: si la regla ya estaba al día, no se toca ningún traspaso (antes revertía en cada recarga).
+    if(!cambio) return false;
     const nuevos = [];
     c.movimientos.forEach(m=>{
-      if(m.estado !== 'traspaso' || !(m.abono > 0) || !/77438998-9/.test(m.desc || '')) return;
+      if(m.parGlobal || m.estado !== 'traspaso' || !(m.abono > 0) || !/77438998-9/.test(m.desc || '')) return;
       // si ya anotaste ese ingreso a mano (mismo día y monto, sin vínculo con la cartola) no se vuelve a registrar
       if(state.ingresos.some(i=> !i.origenCartola && i.fecha === m.fecha && Number(i.monto) === m.abono)) return;
       cartolaSetClasificacion(m, 'ingreso', 'Ventas de InfoProductos', regla ? regla.id : null);
@@ -7449,6 +7451,12 @@ ${INSTRUCCIONES_FORMATO_ASESOR}
     const usados = new Set(movs.map(m=> m.parGlobal).filter(Boolean));
     const dias = (a, b)=> Math.round((new Date(b + 'T00:00:00') - new Date(a + 'T00:00:00')) / 86400000);
     let n = 0;
+    // los abonos ya emparejados que volvieron a quedar como venta de Mercado Pago se devuelven a traspaso
+    movs.filter(m=> m.parGlobal && m.estado === 'clasificado' && m.tipo === 'ingreso' && m.detalle && m.detalle.medioPago === 'Mercado Pago').forEach(m=>{
+      cartolaQuitarEfectos(m.id);
+      cartolaSetClasificacion(m, 'traspaso', 'Traspaso desde Global66', null);
+      m.detalle = null; m.proyecto = ''; n++;
+    });
     movs.filter(g=> g.global && g.interno === 'itau' && g.estado === 'traspaso' && !usados.has(g.id)).sort((a,b)=> a.fecha.localeCompare(b.fecha)).forEach(g=>{
       const cand = movs.filter(m=> !m.global && !m.parGlobal && m.abono === g.cargo && /77438998-9/.test(m.desc || '') && dias(g.fecha, m.fecha) >= -1 && dias(g.fecha, m.fecha) <= 5)
         .sort((a,b)=> Math.abs(dias(g.fecha, a.fecha)) - Math.abs(dias(g.fecha, b.fecha)));
