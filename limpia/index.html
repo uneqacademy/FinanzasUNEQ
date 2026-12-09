@@ -3666,16 +3666,18 @@
   }
   // Dólar observado del día (o del último día hábil anterior). 0 si no se pudo obtener.
   // El servicio (mindicador.cl) a veces tarda más de 30 segundos: se guarda cada dólar obtenido en este navegador, se reutiliza el que ya
-  // se usó en otra compra del mismo día, se espera hasta 8 s por intento (2 intentos) y solo se retrocede un día cuando ese día no tiene dato (fin de semana).
+  // se usó en otra compra del mismo día, se espera hasta 8 s, hay un respaldo en paralelo y solo se retrocede un día cuando ese día no tiene dato (fin de semana).
   async function obtenerDolarDelDia(fechaISO){
     const clave = 'fa_dolar_' + fechaISO;
     try{ const c = Number(localStorage.getItem(clave)); if(c > 0) return c; }catch(e){}
     const usado = [...(state.gastos || []).filter(g=> g.fecha === fechaISO && g.monedaOriginal === 'USD'), ...((state.cartola && state.cartola.tarjetaMovs) || []).filter(m=> m.fecha === fechaISO && m.moneda === 'USD')]
       .map(x=> Number(x.tipoCambio)).find(v=> v > 0);
     if(usado) return usado;
+    const respaldo = dolarDeRespaldo(fechaISO); // se consulta en paralelo: si el servicio oficial falla, ya está listo
+    const oficial = async ()=>{
     let fecha = new Date(fechaISO + 'T00:00:00');
     let retrocesos = 0, fallas = 0;
-    while(retrocesos < 5 && fallas < 2){
+    while(retrocesos < 5 && fallas < 1){
       const dd = `${String(fecha.getDate()).padStart(2,'0')}-${String(fecha.getMonth()+1).padStart(2,'0')}-${fecha.getFullYear()}`;
       try{
         const resp = await Promise.race([fetch(`https://mindicador.cl/api/dolar/${dd}`), new Promise((_, rej)=> setTimeout(()=> rej(new Error('tiempo agotado')), 8000))]);
@@ -3689,6 +3691,25 @@
       } catch(e){ fallas++; }
     }
     return 0;
+    };
+    const of = oficial();
+    // si el servicio oficial no responde en 2,5 s y el respaldo ya tiene el dato, se usa el respaldo sin esperar más
+    const primero = await Promise.race([of, new Promise(r=> setTimeout(()=> r(-1), 2500))]);
+    if(primero > 0) return primero;
+    const rs = await respaldo;
+    if(rs > 0) return rs;
+    const v = primero === -1 ? await of : primero;
+    return v > 0 ? v : 0;
+  }
+  // Respaldo rápido cuando mindicador.cl no responde: cotización de mercado del día (difiere del observado en menos de 0,1%). 0 si tampoco responde.
+  async function dolarDeRespaldo(fechaISO){
+    try{
+      const resp = await Promise.race([fetch(`https://cdn.jsdelivr.net/npm/@fawazahmed0/currency-api@${fechaISO}/v1/currencies/usd.json`), new Promise((_, rej)=> setTimeout(()=> rej(new Error('tiempo agotado')), 6000))]);
+      if(!resp.ok) return 0;
+      const j = await resp.json();
+      const v = Number(j && j.usd && j.usd.clp) || 0;
+      return v > 0 ? Math.round(v * 100) / 100 : 0;
+    } catch(e){ return 0; }
   }
   // Si el servicio del dólar no responde: el dólar ya usado en la compra con tarjeta más cercana en fechas (hasta 10 días). 0 si no hay ninguno.
   function dolarAproximado(fechaISO){
@@ -8051,6 +8072,7 @@ ${INSTRUCCIONES_FORMATO_ASESOR}
         if(rl.fallidos.length) showToast(rl.error);
       }
     }
+    showToast('Guardando en la nube…');
     await tarjetaGuardarTodo();
     showToast(afectadas.length > 1 ? `Listo: se clasificaron ${afectadas.length} compras parecidas.` : 'Compra clasificada.');
     return true;
