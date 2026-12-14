@@ -3031,7 +3031,7 @@
       if(registrarTransferenciasMercadoPago()) await cartolaGuardarTodo();
       if(emparejarTraspasosGlobal()) await cartolaGuardarTodo();
       if(enlazarSueldosGlobal()) await cartolaGuardarTodo();
-      if(tarjetaIgnorarCuotas()) await tarjetaGuardarTodo();
+      if(tarjetaIgnorarContrapartes() + tarjetaIgnorarCuotas()) await tarjetaGuardarTodo();
       if(quitarAsignacionesIngresos()){
         await saveKey('ingresos', state.ingresos, {silent:true});
         await saveKey('cartola', state.cartola, {silent:true});
@@ -7928,7 +7928,7 @@ ${INSTRUCCIONES_FORMATO_ASESOR}
         monto: tipo === 'nacional' ? Math.round(Math.abs(valor)) : 0, moneda: tipo === 'nacional' ? 'CLP' : 'USD', clase: 'compra', estado: 'por_clasificar', prov: true };
       if(tipo === 'internacional') mov.montoUSD = Math.abs(valor);
       if(/monto cancelado|pago tc/.test(d)) mov.clase = tipo === 'nacional' ? 'pago_tarjeta' : 'interno';
-      else if(/traspaso deuda|regul deuda/.test(d)) mov.clase = tipo === 'nacional' ? 'traspaso_deuda' : 'interno';
+      else if(/traspaso deuda|regul deuda/.test(d) || (tipo === 'internacional' && /tradolarpeso/.test(d))) mov.clase = tipo === 'nacional' ? 'traspaso_deuda' : 'interno';
       else if(/comision|intereses?\b|interes de mora|impuesto|mantencion/.test(d)) mov.clase = 'financiero';
       if(mov.clase === 'interno'){ mov.estado = 'ignorado'; mov.categoria = 'Contraparte en dólares — se aplica desde el estado de la tarjeta nacional'; }
       movs.push(mov);
@@ -7967,6 +7967,39 @@ ${INSTRUCCIONES_FORMATO_ASESOR}
   }
   // Una compra en cuotas se registra UNA vez, por el total, en la fecha de compra (estado oficial). Las líneas "1-03 CUOTA" de la consulta
   // provisoria son el cobro de una cuota: si la compra total ya está, se marcan como ignoradas para no contar dos veces el gasto ni la deuda.
+  function tarjetaIgnorarContrapartes(){
+    let n = 0;
+    ((state.cartola && state.cartola.tarjetaMovs) || []).forEach(m=>{
+      if(m.tarjeta !== 'internacional' || m.estado === 'ignorado' || !/tradolarpeso/i.test(m.desc || '')) return;
+      tarjetaQuitarEfectos(m.id);
+      m.clase = 'interno'; m.estado = 'ignorado';
+      m.categoria = 'Contraparte en dólares del traspaso de deuda — se aplica desde el estado de la tarjeta nacional';
+      n++;
+    });
+    return n;
+  }
+  // Entre una consulta provisoria y la siguiente el banco puede ajustar el monto (y a veces el nombre) de una compra: la línea vieja
+  // se reemplaza por la nueva (misma fecha, monto parecido) y le traspasa su clasificación, para no contarla dos veces.
+  function tarjetaAjustarProvisorias(tipo, idsBanco, porAplicar){
+    const movs = state.cartola.tarjetaMovs;
+    const importe = m=> m.moneda === 'USD' ? Number(m.montoUSD) || 0 : Math.abs(Number(m.monto) || 0);
+    const viejas = movs.filter(m=> m.prov && m.tarjeta === tipo && !idsBanco.has(m.id));
+    const usadas = new Set(), quitar = new Set();
+    viejas.forEach(v=>{
+      const nueva = movs.filter(m=> m.prov && m.tarjeta === tipo && idsBanco.has(m.id) && !usadas.has(m.id) && m.fecha === v.fecha && m.clase === v.clase && Math.abs(importe(m) - importe(v)) <= importe(v) * 0.03)
+        .sort((a,b)=> Math.abs(importe(a) - importe(v)) - Math.abs(importe(b) - importe(v)))[0];
+      if(!nueva) return;
+      usadas.add(nueva.id); quitar.add(v.id);
+      if(v.estado !== 'por_clasificar' && nueva.estado === 'por_clasificar'){
+        nueva.estado = v.estado; nueva.categoria = v.categoria; nueva.proyecto = v.proyecto || ''; nueva.detalle = v.detalle || null; nueva.regla = v.regla || null;
+        if(v.tipoCambio > 0) nueva.tipoCambio = v.tipoCambio;
+        if(nueva.estado === 'clasificado') porAplicar.push(nueva);
+      }
+      tarjetaQuitarEfectos(v.id);
+    });
+    state.cartola.tarjetaMovs = movs.filter(m=> !quitar.has(m.id));
+    return quitar.size;
+  }
   function tarjetaIgnorarCuotas(){
     const movs = (state.cartola && state.cartola.tarjetaMovs) || [];
     const primera = t=> cartolaNorm(t).split(/[^a-z0-9]+/)[0] || '';
@@ -8047,7 +8080,7 @@ ${INSTRUCCIONES_FORMATO_ASESOR}
         const fecha = tarjetaFechaISO(r[i]), desc = r[i+1] || '', usd = tarjetaNumero(r[r.length - 1]);
         const d = desc.toLowerCase();
         if(/^total de/.test(d)) return;
-        if(/pago tc|traspaso deuda/.test(d)){
+        if(/pago tc|traspaso deuda|tradolarpeso/.test(d)){
           movs.push({ id: 'tci_' + tarjetaHash(unico((r[0]||'') + desc + usd)), tarjeta:'internacional', fecha, desc, monto: 0, montoUSD: usd, moneda:'USD', clase:'interno', estado:'ignorado', categoria:'Contraparte en dólares del traspaso de deuda — se aplica desde el estado de la tarjeta nacional' });
           return;
         }
@@ -8072,12 +8105,16 @@ ${INSTRUCCIONES_FORMATO_ASESOR}
         const hastaOficial = c.tarjetaArchivos.filter(a=> a.tipo === r.tipo && !a.provisoria).reduce((mx,a)=> a.hasta > mx ? a.hasta : mx, '');
         const importe = x=> x.moneda === 'USD' ? Number(x.montoUSD) || 0 : Math.abs(Number(x.monto) || 0);
         const antes = r.movs.length;
+        const idsBanco = new Set(r.movs.map(m=> m.id));
+        const provAnterior = c.tarjetaArchivos.find(a=> a.provisoria && a.tipo === r.tipo);
         r.movs = r.movs.filter(m=> !(hastaOficial && m.fechaProceso <= hastaOficial) && !c.tarjetaMovs.some(o=> !o.prov && o.tarjeta === r.tipo && o.fecha === m.fecha && Math.abs(importe(o) - importe(m)) < 0.005));
         const yaOficiales = antes - r.movs.length;
         const existentes = new Set(c.tarjetaMovs.map(m=> m.id));
         const clave = r.tipo + '|' + r.hasta;
         let n = 0, rep = 0;
         r.movs.forEach(m=>{ if(existentes.has(m.id)){ rep++; return; } c.tarjetaMovs.push({ ...m, categoria: m.categoria || '', proyecto:'', detalle:null, archivo: clave }); n++; });
+        const ajustadas = !provAnterior || r.hasta >= provAnterior.hasta ? tarjetaAjustarProvisorias(r.tipo, idsBanco, porAplicar) : 0;
+        if(ajustadas) mensajes.push({ nivel:'ok', texto: ajustadas + ' línea' + (ajustadas === 1 ? '' : 's') + ' provisoria' + (ajustadas === 1 ? '' : 's') + ' que el banco ajustó se reemplazaron (no se cuentan dos veces).' });
         c.tarjetaMovs.forEach(m=>{ if(m.prov && m.tarjeta === r.tipo) m.archivo = clave; });
         c.tarjetaArchivos = c.tarjetaArchivos.filter(a=> !(a.provisoria && a.tipo === r.tipo));
         const nProv = c.tarjetaMovs.filter(m=> m.prov && m.tarjeta === r.tipo).length;
@@ -8107,6 +8144,7 @@ ${INSTRUCCIONES_FORMATO_ASESOR}
       rl.fallidos.forEach(m=>{ m.estado = 'por_clasificar'; m.categoria = ''; m.detalle = null; });
       if(rl.fallidos.length) mensajes.push({ nivel:'error', texto: rl.error + ` (${rl.fallidos.length} quedaron por clasificar)` });
     }
+    tarjetaIgnorarContrapartes();
     const cuotas = tarjetaIgnorarCuotas();
     if(cuotas) mensajes.push({ nivel:'ok', texto: cuotas + ' cuota' + (cuotas === 1 ? '' : 's') + ' de compras ya registradas por el total quedaron ignoradas (no suman gasto ni deuda otra vez).' });
     state.tarjetaMensajes = mensajes;
@@ -8186,7 +8224,7 @@ ${INSTRUCCIONES_FORMATO_ASESOR}
   // Los USD que se traspasan vienen del estado de la tarjeta INTERNACIONAL (mismo día); si ese estado no está cargado, se estiman con el dólar del día.
   async function tarjetaTraspasoUSD(mov){
     const dias = f=> Math.abs((new Date(f + 'T00:00:00') - new Date(mov.fecha + 'T00:00:00')) / 86400000);
-    const todos = state.cartola.tarjetaMovs.filter(x=> x.tarjeta === 'internacional' && (x.clase === 'interno' || x.clase === 'pago_tarjeta') && /pago tc|traspaso deuda/i.test(x.desc || ''));
+    const todos = state.cartola.tarjetaMovs.filter(x=> x.tarjeta === 'internacional' && (x.clase === 'interno' || x.clase === 'pago_tarjeta') && /pago tc|traspaso deuda|tradolarpeso/i.test(x.desc || ''));
     const exactos = todos.filter(x=> dias(x.fecha) === 0);
     const pares = exactos.length ? exactos : todos.filter(x=> dias(x.fecha) <= 1);
     if(pares.length) return { usd: pares.reduce((t,x)=> t + Math.abs(Number(x.montoUSD)||0), 0), estimado: false };
