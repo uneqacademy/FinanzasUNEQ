@@ -8004,6 +8004,16 @@ ${INSTRUCCIONES_FORMATO_ASESOR}
     const movs = (state.cartola && state.cartola.tarjetaMovs) || [];
     const primera = t=> cartolaNorm(t).split(/[^a-z0-9]+/)[0] || '';
     let n = 0;
+    // El estado oficial vuelve a listar en cada mes la compra en cuotas completa (01/3, 02/3…): si ya venía en un estado anterior, se ignora.
+    const clave = m=> [m.tarjeta, m.fecha, Math.round(Number(m.monto) || 0), cartolaNorm(m.desc).replace(/[^a-z0-9]/g, '')].join('|');
+    const corteDe = m=> String(m.archivo || '').split('|')[1] || '';
+    movs.forEach(m=>{
+      if(m.prov || m.tarjeta !== 'nacional' || m.estado === 'ignorado' || !/tasa int|cuota/i.test(m.desc || '')) return;
+      if(!movs.some(o=> !o.prov && o !== m && corteDe(o) < corteDe(m) && clave(o) === clave(m))) return;
+      if(m.estado === 'clasificado') tarjetaQuitarEfectos(m.id);
+      m.estado = 'ignorado'; m.categoria = 'Cuota de una compra ya registrada por el total'; m.detalle = null; m.proyecto = ''; m.regla = null;
+      n++;
+    });
     movs.forEach(m=>{
       if(!m.prov || m.tarjeta !== 'nacional' || m.estado === 'ignorado') return;
       const c = String(m.desc || '').match(/(\d+)\s*-\s*(\d+)\s*cuota/i);
