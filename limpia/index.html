@@ -6547,7 +6547,10 @@
     'En las cifras de abajo están los eventos o proyectos creados (por ejemplo SOS26_MAY), las unidades de negocio y los gastos separados por evento y por mes. Los gastos "etiquetados con un evento" son los que tienen ese proyecto.',
     'Sinergia on Stage es la unidad de los eventos presenciales; sus gastos e ingresos se cuentan en el mes del evento. Si el usuario escribe un nombre parecido (SOS26, SOS_MAY26, Sinergia on Stage), asócialo al evento o unidad que más se le parezca y úsalo, sin pedirle que confirme el nombre.',
     'Para promedios "sin" un evento o unidad, usa las líneas ya calculadas "sin ese evento" y, si no está, resta el evento del total mes a mes.',
-    'Si falta información para responder con certeza, dilo en una línea y di qué dato falta.'
+    'Usa las cifras tal como vienen: no las estimes. Venta Bruta e Ingresos Devengados son cosas distintas: usa exactamente la que te pidan. Cuando pidan ingresos reales a caja o a la cuenta corriente, usa "Ingreso real por ventas" de la tabla de CAJA (no el total de entradas, que incluye uso de línea de crédito y otras entradas que no son venta), y menciónalo.',
+    'Para informes y cruces que no vengan calculados, súmalos tú desde el detalle registro por registro y revisa la suma. No digas que no tienes acceso a un dato sin buscarlo antes en el detalle.',
+    'Si falta información para responder con certeza, dilo en una línea y di qué dato falta.',
+    'Termina siempre tu respuesta completa con la marca [FIN].'
   ].join('\n');
   function limpiarTextoAsesor(texto){
     let t = String(texto == null ? '' : texto).replace(/\r/g, '');
@@ -6585,25 +6588,93 @@
     cerrar();
     return html;
   }
-  // Mes a mes del año hasta el mes en curso: flujo de caja (lo que entró y salió de verdad) y Estado de Resultados,
-  // con sus promedios — para poder responder preguntas como "¿cuál es el flujo promedio?".
+  // Estado de Resultados (las mismas columnas de la pantalla) y caja mes a mes separada por origen, para que el asesor
+  // no confunda Venta Bruta con Ingresos Devengados ni cuente los usos de la línea de crédito como ingresos.
   function resumenAnualAsesor(anio, mesIdx){
     try{
-      const flujo = getMonthlyStats(anio), eerr = getEstadoResultadosMensual(anio);
-      const lf = [], le = [];
-      let sumaRes = 0, n = 0, sumaIng = 0, sumaEgr = 0, sumaUt = 0, nUt = 0;
+      const eerr = getEstadoResultadosMensual(anio), flujo = getMonthlyStats(anio);
+      const ingPorId = {}; state.ingresos.forEach(function(i){ ingPorId[i.id] = i; });
+      const caja = Array.from({length:12}, function(){ return { ventas:0, usd:0, noVenta:0, linea:0 }; });
+      state.tesoreria.movimientos.forEach(function(mv){
+        if(mv.tipo !== 'entrada' || !mv.fecha || !esMovimientoVigente(mv)) return;
+        const d = new Date(mv.fecha + 'T00:00:00'); if(d.getFullYear() !== anio) return;
+        const c = caja[d.getMonth()], origen = mv.origen || '', monto = Number(mv.monto) || 0;
+        if(origen.startsWith('ingreso:')){ const ing = ingPorId[origen.slice(8)]; if(ing && !esIngresoVenta(ing)) c.noVenta += monto; else c.ventas += monto; }
+        else if(origen.startsWith('conversion:')) c.usd += monto;
+        else if(origen.startsWith('giro:') || origen.startsWith('sobregiro:')) c.linea += monto;
+      });
+      const pct = function(a, b){ return b ? (a / b * 100).toFixed(1).replace('.', ',') + '%' : 'sin ventas'; };
+      const le = [], lc = [];
       for(let i = 0; i <= mesIdx; i++){
-        const f = flujo[i], e = eerr[i];
-        const hay = (f.ingresosCobradosFlujo || 0) !== 0 || (f.gastosFlujo || 0) !== 0;
-        if(hay){ n++; sumaRes += f.resultadoOperativo; sumaIng += f.ingresosCobradosFlujo; sumaEgr += f.gastosFlujo; }
-        lf.push('  ' + MESES[i] + ': ingresos ' + fmtMoney(f.ingresosCobradosFlujo) + ', egresos ' + fmtMoney(f.gastosFlujo) + ', resultado ' + fmtMoney(f.resultadoOperativo) + ', saldo acumulado ' + fmtMoney(f.operativoAcumFinal));
-        const conMov = (e.ingresosDevengados || 0) !== 0 || (e.costosDirectos || 0) !== 0 || (e.gastosOperacionales || 0) !== 0;
-        if(conMov){ nUt++; sumaUt += e.utilidadNeta; }
-        le.push('  ' + MESES[i] + ': ingresos devengados ' + fmtMoney(e.ingresosDevengados) + ', utilidad neta ' + fmtMoney(e.utilidadNeta));
+        const e = eerr[i], f = flujo[i], c = caja[i], vb = getVentaBrutaMensual(anio, i), real = c.ventas + c.usd;
+        le.push([MESES[i], fmtMoney(vb), fmtMoney(e.ingresosDevengados), fmtMoney(e.costosDirectos), fmtMoney(e.margenBruto), fmtMoney(e.gastosOperacionales), fmtMoney(e.utilidadOperativa), fmtMoney(e.gastosFinancieros), fmtMoney(e.utilidadNeta)].join(' | '));
+        lc.push([MESES[i], fmtMoney(c.ventas), fmtMoney(c.usd), fmtMoney(real), pct(real, vb), fmtMoney(c.noVenta), fmtMoney(c.linea), fmtMoney(f.ingresosCobradosFlujo), fmtMoney(f.gastosFlujo), fmtMoney(f.resultadoOperativo), fmtMoney(f.operativoAcumFinal)].join(' | '));
       }
-      return 'Flujo de Caja mes a mes (' + anio + '):\n' + lf.join('\n') + '\n  Promedio mensual de ingresos: ' + fmtMoney(n ? Math.round(sumaIng / n) : 0) + ', de egresos: ' + fmtMoney(n ? Math.round(sumaEgr / n) : 0) + ', del resultado de flujo: ' + fmtMoney(n ? Math.round(sumaRes / n) : 0) + ' (sobre ' + n + ' meses con movimiento)\n' +
-        'Estado de Resultados mes a mes (' + anio + '):\n' + le.join('\n') + '\n  Promedio mensual de utilidad neta: ' + fmtMoney(nUt ? Math.round(sumaUt / nUt) : 0) + '\n';
-    } catch(e){ return ''; }
+      return 'ESTADO DE RESULTADOS ' + anio + ' (idéntico a la pantalla)\nMes | Venta Bruta (ventas cerradas en el mes, monto total) | Ingresos Devengados (prorrateados) | Costos Directos | Margen Bruto | Gastos Operacionales | Utilidad Operativa | Gastos Financieros | Utilidad Neta\n' + le.join('\n') + '\n\n' +
+        'CAJA ' + anio + ' (lo que entró y salió de verdad)\nMes | Cobros de ventas en pesos | USD convertidos a pesos | Ingreso real por ventas (suma de las dos anteriores) | Ingreso real por ventas / Venta Bruta | Entradas que no son venta | Uso de línea de crédito (es deuda, no ingreso) | Total entradas (como en Flujo de Caja) | Egresos | Resultado | Saldo acumulado\n' + lc.join('\n') + '\n';
+    } catch(e){ console.error('Asesor: resumen anual', e); return ''; }
+  }
+  // El detalle registro por registro, para que el asesor pueda armar informes y cruzar datos.
+  function detalleCompletoAsesor(anio){
+    try{
+      const txt = function(v){ return String(v == null ? '' : v).replace(/[\r\n|]+/g, ' ').trim().slice(0, 60); };
+      const delAnio = function(f){ return String(f || '').slice(0, 4) === String(anio); };
+      const porFecha = function(a, b){ return String(a[0]).localeCompare(String(b[0])); };
+      const tabla = function(titulo, filas){ return '\n' + titulo + ' (' + filas.length + ')\n' + filas.sort(porFecha).map(function(f){ return f.join('|'); }).join('\n') + '\n'; };
+      const egresoFlujo = state.config.categoriasEgresoFlujo || CATEGORIAS_EGRESO_FLUJO_DEFAULT;
+      let out = '';
+      out += tabla('VENTAS: fecha de venta|cliente o producto|tipo|monto total|cuotas|meses de devengo|evento', state.contratosDevengados
+        .filter(function(c){ return delAnio(c.fechaVentaLote || c.fechaInicio); })
+        .map(function(c){ return [c.fechaVentaLote || c.fechaInicio, txt(c.nombre), txt(c.tipoIngreso), Math.round(Number(c.montoTotal) || 0), c.numeroCuotasPago || 1, c.duracionMeses || 1, txt(c.proyecto)]; }));
+      out += tabla('COBROS E INGRESOS: fecha|categoría|cliente o glosa|monto|estado|es venta|evento', state.ingresos
+        .filter(function(i){ return delAnio(i.fecha); })
+        .map(function(i){ return [i.fecha, txt(i.categoria), txt(i.cliente || i.descripcion), Math.round(Number(i.monto) || 0), txt(i.estado), esIngresoVenta(i) ? 'sí' : 'no', txt(i.proyecto)]; }));
+      out += tabla('GASTOS Y SALIDAS: fecha de pago|mes en Estado de Resultados|categoría|proveedor o glosa|monto pagado|monto que cuenta en Estado de Resultados|estado|evento', state.gastos
+        .filter(function(g){ return delAnio(g.fecha) || delAnio(fechaEERRGasto(g)); })
+        .map(function(g){ return [g.fecha, String(fechaEERRGasto(g) || '').slice(0, 7), txt(g.categoria), txt(g.proveedor || g.descripcion), Math.round(Number(g.monto) || 0), egresoFlujo.includes(g.categoria) ? 0 : Math.round(montoNegocioGasto(g)), txt(g.estado), txt(proyectoEfectivoGasto(g))]; }));
+      out += '\nDEUDAS: nombre|categoría|monto original|saldo actual|vencimiento\n' + state.deudas.inventario.map(function(d){ return [txt(d.nombre), txt(d.categoria), Math.round(Number(d.montoOriginal) || 0), getSaldoDeuda(d.id), d.fechaVencimiento || ''].join('|'); }).join('\n') + '\n';
+      out += tabla('PAGOS DE DEUDA: fecha|deuda|total pagado|capital|interés', state.deudas.pagos
+        .filter(function(p){ return delAnio(p.fecha); })
+        .map(function(p){ const d = state.deudas.inventario.find(function(x){ return x.id === p.deudaId; }); return [p.fecha, txt(d && d.nombre), Math.round(Number(p.montoTotal) || 0), Math.round(Number(p.capital) || 0), Math.round((Number(p.interes) || 0) + (Number(p.interesMora) || 0))]; }));
+      const bov = getSaldosTodasBovedas();
+      out += '\nSALDOS HOY: ' + BOVEDAS.map(function(b){ return txt(b.label || b.nombre || b.id) + ' ' + fmtMoney(bov[b.id]); }).join(', ') + '; dólares US$' + getSaldoUSD().toFixed(2) + '\n';
+      const pendientes = (state.cartola.movimientos || []).filter(function(m){ return m.estado === 'por_clasificar' || m.estado === 'deuda'; }).length + (state.cartola.tarjetaMovs || []).filter(function(m){ return m.estado === 'por_clasificar'; }).length;
+      out += 'Movimientos sin clasificar (todavía no cuentan en ninguna cifra): ' + pendientes + '\n';
+      return out;
+    } catch(e){ console.error('Asesor: detalle', e); return '\n(No se pudo armar el detalle registro por registro.)\n'; }
+  }
+  // La conversación guardada no repite las cifras en cada turno: solo queda la pregunta (las cifras van frescas cada vez).
+  const MARCA_PREGUNTA_ASESOR = '[Pregunta del usuario]\n';
+  function aligerarHistorialAsesor(v){
+    if(typeof v === 'string'){ const i = v.lastIndexOf(MARCA_PREGUNTA_ASESOR); return i >= 0 ? v.slice(i + MARCA_PREGUNTA_ASESOR.length) : v; }
+    if(Array.isArray(v)) return v.map(aligerarHistorialAsesor);
+    if(v && typeof v === 'object'){ const o = {}; Object.keys(v).forEach(function(k){ o[k] = aligerarHistorialAsesor(v[k]); }); return o; }
+    return v;
+  }
+  // Pide la respuesta y, si llega cortada (sin la marca [FIN]), pide que continúe hasta completarla.
+  async function preguntarAsesor(pregunta){
+    const llamar = firebase.functions().httpsCallable('asesorIA', { timeout: 300000 });
+    const textoDe = function(r){ return (r && r.data && typeof r.data.respuesta === 'string') ? r.data.respuesta : ''; };
+    let conDetalle = true, historial = state.asesorHistorialAPI, total = '';
+    let pedido = pregunta;
+    for(let vuelta = 0; vuelta < 4; vuelta++){
+      let resp;
+      try{ resp = await llamar({ pregunta: construirContextoFinancieroAsesor(conDetalle) + pedido, historial: historial }); }
+      catch(err){
+        if(total) break;
+        if(!conDetalle || err.code === 'permission-denied' || err.code === 'unauthenticated') throw err;
+        conDetalle = false; continue; // si el detalle completo es demasiado para el servidor, va solo el resumen
+      }
+      const parte = textoDe(resp);
+      if(!limpiarTextoAsesor(parte)){ if(total) break; continue; }
+      total += parte;
+      if(Array.isArray(resp.data.historial)) historial = aligerarHistorialAsesor(resp.data.historial);
+      if(/\[FIN\]/.test(total)) break;
+      pedido = 'Tu respuesta anterior se cortó. Continúa exactamente desde donde quedó, sin repetir nada ni saludar, y termina con [FIN].';
+    }
+    total = total.replace(/\s*\[FIN\]/g, '').trim();
+    if(total) state.asesorHistorialAPI = historial;
+    return total;
   }
   // Eventos/proyectos y unidades de negocio: qué eventos existen, cuánto gastó y rindió cada uno, y el gasto mes a mes
   // separado por evento (para poder responder "el gasto promedio sin SOS26_MAY", "cuánto costó cada evento", "por unidad").
@@ -6664,7 +6735,7 @@
       return lineas.join('\n') + '\n';
     } catch(e){ return ''; }
   }
-  function construirContextoFinancieroAsesor(){
+  function construirContextoFinancieroAsesor(conDetalle){
     const hoy = new Date();
     const anio = hoy.getFullYear();
     const mesIdx = hoy.getMonth();
@@ -6688,6 +6759,7 @@ Flujo de Caja:
 Deudas activas:
 ${lineasDeuda}
 ${resumenAnualAsesor(anio, mesIdx)}${resumenProyectosUnidadesAsesor(anio, mesIdx)}
+${conDetalle === false ? '' : detalleCompletoAsesor(anio)}
 ${INSTRUCCIONES_FORMATO_ASESOR}
 
 [Pregunta del usuario]
@@ -13377,18 +13449,11 @@ ${INSTRUCCIONES_FORMATO_ASESOR}
         // agrega un gasto o un pago entre una pregunta y otra, el asesor siempre ve las cifras más actuales,
         // no las de cuando empezó la conversación. La Cloud Function no necesita saber nada de esto — para
         // ella es simplemente una pregunta más larga.
-        const preguntaConContexto = construirContextoFinancieroAsesor() + pregunta;
-        const llamarAsesor = firebase.functions().httpsCallable('asesorIA');
-        const textoDe = function(r){ return (r && r.data && typeof r.data.respuesta === 'string') ? limpiarTextoAsesor(r.data.respuesta) : ''; };
-        let resp = await llamarAsesor({ pregunta: preguntaConContexto, historial: state.asesorHistorialAPI });
-        // A veces la respuesta llega vacía: se reintenta una vez antes de avisar (sin dejar nada vacío en la conversación).
-        if(!textoDe(resp)) resp = await llamarAsesor({ pregunta: preguntaConContexto, historial: state.asesorHistorialAPI });
-        if(!textoDe(resp)){
-          console.error('Asesor IA: respuesta vacía', resp && resp.data);
+        const respuesta = await preguntarAsesor(pregunta);
+        if(!respuesta){
           state.asesorError = 'El asesor respondió en blanco. Intenta de nuevo o reformula la pregunta con otras palabras.';
         } else {
-          state.asesorChat.push({role:'assistant', text: resp.data.respuesta});
-          if(Array.isArray(resp.data.historial)) state.asesorHistorialAPI = resp.data.historial;
+          state.asesorChat.push({role:'assistant', text: respuesta});
         }
       } catch(err){
         console.error('Error del asesor IA', err);
